@@ -19,6 +19,7 @@ from flask import (
     redirect,
     render_template,
     request,
+    send_from_directory,
     session,
     url_for,
 )
@@ -119,7 +120,7 @@ def create_app() -> Flask:
 
     @app.before_request
     def maintain_expirations():
-        if request.endpoint not in {"static"}:
+        if request.endpoint not in {"static", "favicon"}:
             expire_stale_orders()
 
     @app.after_request
@@ -933,6 +934,10 @@ def create_app() -> Flask:
 
     with app.app_context():
         bootstrap()
+
+    @app.get("/favicon.ico")
+    def favicon():
+        return send_from_directory(app.static_folder, "favicon.ico", max_age=86400)
 
     gateway.register(app)
     crypto.start_background_watcher(app, app.config["CRYPTO_WATCH_INTERVAL"])

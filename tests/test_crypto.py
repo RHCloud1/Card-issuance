@@ -753,3 +753,15 @@ class BscTests(CryptoTestBase):
         self.assertIn('value="usdt_trc20"', page)
         self.assertIn('value="usdt_bep20"', page)
         self.assertEqual(crypto.extract_tx_hash("https://bscscan.com/tx/0x" + "Cd" * 32), "cd" * 32)
+
+
+class FaviconTests(CryptoTestBase):
+    def test_favicon_is_linked_and_served(self):
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertIn("favicon.svg", page)
+        self.assertIn("apple-touch-icon.png", page)
+        ico = self.client.get("/favicon.ico")
+        self.assertEqual(ico.status_code, 200)
+        self.assertEqual(ico.data[:4], b"\x00\x00\x01\x00")
+        ico.close()
+        self.assertIn(b"<svg", self.client.get("/static/favicon.svg").data)
