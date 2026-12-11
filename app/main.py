@@ -271,8 +271,11 @@ def create_app() -> Flask:
         )
         crypto_payment = None
         if crypto.is_crypto_provider(provider) and order["crypto_amount"]:
+            net = crypto.network(provider["provider_type"])
             crypto_payment = {
-                "network": "TRON (TRC20)",
+                "network": net["label"],
+                "network_short": net["short"],
+                "is_bsc": provider["provider_type"] == crypto.BSC_PROVIDER_TYPE,
                 "token": "USDT",
                 "address": order["crypto_address"],
                 "amount": crypto.units_to_text(order["crypto_amount"]),
@@ -694,7 +697,7 @@ def create_app() -> Flask:
                 return render_template("admin/payment_form.html", provider=form_values)
             if crypto.is_crypto_provider(provider) and is_enabled:
                 try:
-                    crypto.parse_config(parsed_config)
+                    crypto.parse_config(parsed_config, provider["provider_type"])
                 except crypto.CryptoConfigError as exc:
                     flash(f"无法启用：{exc}", "error")
                     return render_template("admin/payment_form.html", provider=form_values)
@@ -705,10 +708,11 @@ def create_app() -> Flask:
                     old_config = json.loads(provider["config_json"] or "{}")
                 except json.JSONDecodeError:
                     old_config = {}
+                defaults = crypto.default_config(provider["provider_type"])
                 changed = [
-                    key for key in ("token_contract", "api_base")
-                    if str(parsed_config.get(key) or crypto.DEFAULT_CONFIG[key]).strip()
-                    != str(old_config.get(key) or crypto.DEFAULT_CONFIG[key]).strip()
+                    key for key in crypto.NETWORK_KEYS[provider["provider_type"]]
+                    if str(parsed_config.get(key) or defaults[key]).strip().lower()
+                    != str(old_config.get(key) or defaults[key]).strip().lower()
                 ]
                 if changed and crypto.has_open_orders(code):
                     flash(
@@ -747,7 +751,7 @@ def create_app() -> Flask:
         next_value = 0 if provider["is_enabled"] else 1
         if next_value and crypto.is_crypto_provider(provider):
             try:
-                crypto.parse_config(provider["config_json"])
+                crypto.parse_config(provider["config_json"], provider["provider_type"])
             except crypto.CryptoConfigError as exc:
                 flash(f"无法启用：{exc}", "error")
                 return redirect(url_for("admin_payment_edit", code=code))
@@ -764,10 +768,16 @@ def create_app() -> Flask:
         transfers = fetch_all(
             "SELECT * FROM crypto_transfers ORDER BY block_time DESC, id DESC LIMIT 200"
         )
+        tx_urls = {
+            p["code"]: crypto.network(p["provider_type"])["tx_url"]
+            for p in fetch_all("SELECT code, provider_type FROM payment_providers")
+        }
+        tx_urls["_default"] = crypto.network(crypto.PROVIDER_TYPE)["tx_url"]
         return render_template(
             "admin/crypto_transfers.html",
             transfers=transfers,
             providers=crypto.enabled_crypto_providers(),
+            tx_urls=tx_urls,
         )
 
     @app.post(f"{admin_path}/crypto-transfers/scan")
@@ -965,13 +975,15 @@ def ensure_payment_providers() -> None:
         ("wechat", "微信支付官方接口", "wechat", 0, "0"),
         ("aggregate", "聚合支付接口", "aggregate", 0, "0"),
         ("usdt_trc20", "USDT (TRC20)", crypto.PROVIDER_TYPE, 0, "0"),
+        ("usdt_bep20", "USDT (BEP20 / BSC)", crypto.BSC_PROVIDER_TYPE, 0, "0"),
     ]
     now = utcnow()
     for code, name, provider_type, enabled, fee_rate in defaults:
         exists = fetch_one("SELECT id FROM payment_providers WHERE code = ?", (code,))
         if not exists:
             config_json = (
-                crypto.default_config_json() if provider_type == crypto.PROVIDER_TYPE else "{}"
+                crypto.default_config_json(provider_type)
+                if provider_type in crypto.CRYPTO_TYPES else "{}"
             )
             get_db().execute(
                 """
@@ -1314,7 +1326,7 @@ def create_order(
         crypto_address = ""
         if crypto.is_crypto_provider(provider):
             try:
-                cfg = crypto.parse_config(provider["config_json"])
+                cfg = crypto.parse_config(provider["config_json"], provider["provider_type"])
             except crypto.CryptoConfigError as exc:
                 current_app.logger.error("USDT provider misconfigured: %s", exc)
                 raise ValueError("该支付方式暂不可用，请选择其他方式。") from exc

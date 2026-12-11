@@ -636,3 +636,120 @@ class LedgerConsistencyTests(CryptoTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+BSC_ADDRESS = "0x" + hashlib.sha256(b"bsc-shop").hexdigest()[:40]
+BSC_BUYER = "0x" + hashlib.sha256(b"bsc-buyer").hexdigest()[:40]
+
+
+def bsc_log(units6, *, to=BSC_ADDRESS, tx="ab" * 32, stamp=None, contract=crypto.BSC_USDT_CONTRACT, extra=0):
+    """构造一条 eth_getLogs 返回的 USDT Transfer 事件（BSC 上 18 位小数）。"""
+    return {
+        "address": contract,
+        "topics": [crypto.TRANSFER_TOPIC, "0x" + "0" * 24 + BSC_BUYER[2:], "0x" + "0" * 24 + to[2:]],
+        "data": hex(units6 * 10**12 + extra),
+        "transactionHash": "0x" + tx,
+        "blockTimestamp": hex(int(stamp if stamp is not None else time.time())),
+        "removed": False,
+    }
+
+
+class BscTests(CryptoTestBase):
+    """USDT (BEP20 / BSC) 通道：和 TRC20 共用匹配逻辑，地址、精度和查询方式不同。"""
+
+    def setUp(self):
+        super().setUp()
+        config = dict(crypto.BSC_DEFAULT_CONFIG, address=BSC_ADDRESS.upper().replace("0X", "0x"))
+        self.execute(
+            "UPDATE payment_providers SET is_enabled = 1, config_json = ? WHERE code = 'usdt_bep20'",
+            (json.dumps(config),),
+        )
+        self.execute("UPDATE products SET currency = 'USDT', price_cents = 350 WHERE id = ?", (self.product,))
+
+    def bsc_order(self, client=None):
+        response = self.post_order(client, provider="usdt_bep20")
+        self.assertEqual(response.status_code, 302, response.get_data(as_text=True))
+        return response.location.rsplit("/", 1)[1]
+
+    def bsc_scan(self, *logs):
+        with self.app.app_context():
+            provider = get_db().execute("SELECT * FROM payment_providers WHERE code = 'usdt_bep20'").fetchone()
+            cfg = crypto.parse_config(provider["config_json"], provider["provider_type"])
+            since = datetime.now(UTC) - timedelta(hours=1)
+            transfers = [t for t in (crypto._parse_bep20_log(l, cfg, since) for l in logs) if t]
+            return crypto.scan_provider(provider, fetch=lambda c, s: transfers)
+
+    def test_bsc_address_and_config(self):
+        self.assertTrue(crypto.is_valid_evm_address(BSC_ADDRESS))
+        self.assertFalse(crypto.is_valid_evm_address(SHOP_ADDRESS))
+        self.assertFalse(crypto.is_valid_evm_address(BSC_ADDRESS[:-1]))
+        with self.assertRaises(crypto.CryptoConfigError):
+            crypto.parse_config({"address": SHOP_ADDRESS}, crypto.BSC_PROVIDER_TYPE)
+        with self.assertRaises(crypto.CryptoConfigError):  # TRC20 通道不收 0x 地址
+            crypto.parse_config({"address": BSC_ADDRESS}, crypto.PROVIDER_TYPE)
+        cfg = crypto.parse_config({"address": BSC_ADDRESS.upper().replace("0X", "0x")}, crypto.BSC_PROVIDER_TYPE)
+        self.assertEqual((cfg.address, cfg.network, cfg.token_decimals), (BSC_ADDRESS, "usdt_bep20", 18))
+
+    def test_log_parsing(self):
+        cfg = crypto.parse_config({"address": BSC_ADDRESS}, crypto.BSC_PROVIDER_TYPE)
+        since = datetime.now(UTC) - timedelta(hours=1)
+        t = crypto._parse_bep20_log(bsc_log(3_500_000), cfg, since)
+        self.assertEqual((t.units, t.tx_id, t.to_address, t.from_address), (3_500_000, "ab" * 32, BSC_ADDRESS, BSC_BUYER))
+        # 超过 6 位小数的零头舍去（多付零头不影响匹配）
+        self.assertEqual(crypto._parse_bep20_log(bsc_log(3_500_000, extra=7), cfg, since).units, 3_500_000)
+        self.assertIsNone(crypto._parse_bep20_log(bsc_log(1, contract="0x" + "1" * 40), cfg, since))
+        self.assertIsNone(crypto._parse_bep20_log(bsc_log(1, to="0x" + "2" * 40), cfg, since))
+        self.assertIsNone(crypto._parse_bep20_log(dict(bsc_log(1), removed=True), cfg, since))
+        self.assertIsNone(crypto._parse_bep20_log(bsc_log(1, stamp=time.time() - 7200), cfg, since))
+
+    def test_fetch_queries_finalized_blocks_in_chunks(self):
+        cfg = crypto.parse_config({"address": BSC_ADDRESS, "block_range": 1000}, crypto.BSC_PROVIDER_TYPE)
+        now = int(time.time())
+        calls = []
+
+        def fake_rpc(c, method, params):
+            calls.append((method, params))
+            if method == "eth_getBlockByNumber":
+                if params[0] == "finalized":
+                    return {"number": hex(100_000), "timestamp": hex(now)}
+                return {"number": params[0], "timestamp": hex(now - 5000)}  # 10000 个块 5000 秒：0.5 秒一块
+            return [bsc_log(3_500_000, stamp=now - 60)] if params[0]["toBlock"] == hex(100_000) else []
+
+        with patch.object(crypto, "_rpc", side_effect=fake_rpc):
+            transfers = crypto.fetch_transfers(cfg, datetime.now(UTC) - timedelta(minutes=30))
+        self.assertEqual([t.units for t in transfers], [3_500_000])
+        ranges = [(int(p[0]["fromBlock"], 16), int(p[0]["toBlock"], 16)) for m, p in calls if m == "eth_getLogs"]
+        self.assertTrue(all(b - a < 1000 for a, b in ranges))
+        self.assertEqual(ranges[-1][1], 100_000)  # 只查到 finalized 区块
+        self.assertLessEqual(ranges[0][0], 100_000 - 3600)  # 30 分钟 ≈ 3600 块，再留余量
+        self.assertTrue(all(p[0]["topics"][2].endswith(BSC_ADDRESS[2:]) for m, p in calls if m == "eth_getLogs"))
+
+    def test_bsc_order_is_fulfilled_by_exact_transfer(self):
+        order_no = self.bsc_order()
+        order = self.order_row(order_no)
+        self.assertEqual((order["crypto_amount"], order["crypto_address"]), (3_500_000, BSC_ADDRESS))
+        page = self.client.get(f"/checkout/{order_no}").get_data(as_text=True)
+        self.assertIn("BEP20", page)
+        self.assertIn("只能用", page)
+        self.assertIn("ERC20", page)  # 提醒以太坊系网络地址长得一样
+        self.assertIn(BSC_ADDRESS, page)
+        self.bsc_scan(bsc_log(3_500_000))
+        order = self.order_row(order_no)
+        self.assertEqual(order["status"], "fulfilled")
+        self.assertEqual(order["payment_trade_no"], "ab" * 32)
+
+    def test_networks_have_separate_amounts(self):
+        trc = self.order_row(self.place_order())
+        bsc = self.order_row(self.bsc_order(self.app.test_client()))
+        # 两个通道各自从整数金额开始分配，不会互相挤出尾数
+        self.assertEqual((trc["crypto_amount"], bsc["crypto_amount"]), (3_500_000, 3_500_000))
+        # TRC20 的入账不会发给 BSC 订单
+        self.scan(self.transfer(3_500_000))
+        self.assertEqual(self.order_row(trc["order_no"])["status"], "fulfilled")
+        self.assertEqual(self.order_row(bsc["order_no"])["status"], "pending")
+
+    def test_buy_page_offers_both_networks_and_explorer_hash(self):
+        page = self.client.get(f"/buy/{self.product}").get_data(as_text=True)
+        self.assertIn('value="usdt_trc20"', page)
+        self.assertIn('value="usdt_bep20"', page)
+        self.assertEqual(crypto.extract_tx_hash("https://bscscan.com/tx/0x" + "Cd" * 32), "cd" * 32)

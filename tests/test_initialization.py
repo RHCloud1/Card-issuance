@@ -88,7 +88,7 @@ class InitializationTests(unittest.TestCase):
                 self.assertEqual(connection.execute("SELECT username FROM admin_users").fetchone()[0], "worker-admin@example.com")
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM categories").fetchone()[0], 1)
                 providers = connection.execute("SELECT code FROM payment_providers ORDER BY code").fetchall()
-                self.assertEqual(providers, [("aggregate",), ("alipay",), ("mock",), ("usdt_trc20",), ("wechat",)])
+                self.assertEqual(providers, [("aggregate",), ("alipay",), ("mock",), ("usdt_bep20",), ("usdt_trc20",), ("wechat",)])
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM orders").fetchone()[0], 0)
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM cards").fetchone()[0], 0)
 

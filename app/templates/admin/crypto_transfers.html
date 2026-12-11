@@ -37,7 +37,7 @@
                     <td>{{ t.block_time }}</td>
                     <td>{{ t.amount_units|usdt }}</td>
                     <td><code>{{ t.from_address }}</code></td>
-                    <td><a href="https://tronscan.org/#/transaction/{{ t.tx_id }}" target="_blank" rel="noopener noreferrer"><code>{{ t.tx_id[:10] }}…{{ t.tx_id[-6:] }}</code></a></td>
+                    <td><a href="{{ tx_urls.get(t.provider_code, tx_urls['_default']).format(t.tx_id.split('#')[0]) }}" target="_blank" rel="noopener noreferrer"><code>{{ t.tx_id[:10] }}…{{ t.tx_id[-6:] }}</code></a></td>
                     <td>{{ status_labels.get(t.status, t.status) }}</td>
                     <td>
                         {% if t.order_no %}

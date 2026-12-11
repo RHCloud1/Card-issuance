@@ -675,6 +675,11 @@ code {
     border-radius: 6px;
 }
 
+.network-warning {
+    margin: 0 0 14px;
+    line-height: 1.6;
+}
+
 .crypto-tips {
     margin: 0;
     padding-left: 20px;

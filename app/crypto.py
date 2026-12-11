@@ -1,16 +1,17 @@
-"""USDT-TRC20 收款：固定收款地址 + 唯一金额匹配 + 链上到账自动发卡。
+"""USDT 收款（TRC20 / BEP20）：固定收款地址 + 唯一金额匹配 + 链上到账自动发卡。
 
 工作方式
 --------
 1. 下单时按后台配置的汇率把人民币金额换算为 USDT，并在同一收款地址的
    未完成订单之间分配一个唯一的“尾数”（例如 13.71 / 13.72 / 13.73）。
 2. 买家向收款地址转入精确金额。
-3. 后台线程（或买家停留在订单页时的状态轮询）通过 TronGrid 公共接口
-   拉取该地址已确认的 USDT 入账，按“金额 + 时间窗口”匹配订单并发卡。
+3. 后台线程（或买家停留在订单页时的状态轮询）拉取该地址已确认的 USDT 入账
+   （TRON 用 TronGrid 接口，BSC 用公共节点的 eth_getLogs），按“金额 + 时间窗口”匹配订单并发卡。
 4. 每笔链上交易号只会被使用一次；无法匹配的入账会记录下来，
    管理员可以在后台手动指派给订单。
 
-不需要私钥，也不需要第三方支付商户号，只要一个 TRON 钱包地址。
+不需要私钥，也不需要第三方支付商户号，只要一个钱包地址。每个网络是一个独立的收款通道，
+唯一金额和匹配都按通道分开。
 """
 
 from __future__ import annotations
@@ -32,10 +33,17 @@ from flask import current_app
 from .db import fetch_all, fetch_one, get_db, utcnow
 
 PROVIDER_TYPE = "usdt_trc20"
+BSC_PROVIDER_TYPE = "usdt_bep20"
+CRYPTO_TYPES = (PROVIDER_TYPE, BSC_PROVIDER_TYPE)
+# 订单和入账里的金额统一按 6 位小数的整数单位保存（BSC 的 18 位小数换算过来）。
 USDT_DECIMALS = 6
 UNIT = 10**USDT_DECIMALS
 MAINNET_USDT_CONTRACT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
 DEFAULT_API_BASE = "https://api.trongrid.io"
+BSC_USDT_CONTRACT = "0x55d398326f99059ff775485246999027b3197955"
+DEFAULT_BSC_RPC = "https://bsc-rpc.publicnode.com"
+# ERC20 Transfer(address,address,uint256) 事件
+TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 # 订单过期后仍继续扫描一段时间，用来识别“按时付款但扫描滞后”和“迟到付款”。
 LATE_SCAN_WINDOW = timedelta(hours=6)
 # 一个唯一金额用过之后，要过一段时间才再分给新订单（待支付的订单一直占着）。
@@ -56,6 +64,26 @@ DEFAULT_CONFIG = {
     "token_contract": MAINNET_USDT_CONTRACT,
 }
 
+BSC_DEFAULT_CONFIG = {
+    "address": "",
+    "cny_per_usdt": "7.20",
+    "amount_step": "0.01",
+    "max_slots": 100,
+    "rpc_url": DEFAULT_BSC_RPC,
+    "token_contract": BSC_USDT_CONTRACT,
+    "token_decimals": 18,
+    # 公共节点每次 eth_getLogs 最多查多少个区块（publicnode 为 10000）
+    "block_range": 10000,
+}
+
+# 网络名称（付款页、后台显示）和浏览器交易链接
+NETWORKS = {
+    PROVIDER_TYPE: {"label": "TRON (TRC20)", "short": "TRC20", "tx_url": "https://tronscan.org/#/transaction/{}"},
+    BSC_PROVIDER_TYPE: {"label": "BNB Smart Chain (BEP20)", "short": "BEP20（BSC）", "tx_url": "https://bscscan.com/tx/0x{}"},
+}
+# 决定“这是哪条链”的配置项：还有未结清订单时不能改（换地址不受限制，旧地址会继续对账）。
+NETWORK_KEYS = {PROVIDER_TYPE: ("token_contract", "api_base"), BSC_PROVIDER_TYPE: ("token_contract", "rpc_url")}
+
 _B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
 
@@ -70,8 +98,11 @@ class CryptoConfig:
     step_units: int
     max_slots: int
     api_key: str
-    api_base: str
+    api_base: str  # TRON：TronGrid 接口；BSC：节点 RPC 地址
     token_contract: str
+    network: str = PROVIDER_TYPE
+    token_decimals: int = USDT_DECIMALS
+    block_range: int = 0
 
 
 @dataclass(frozen=True)
@@ -84,11 +115,19 @@ class Transfer:
 
 
 def is_crypto_provider(provider) -> bool:
-    return bool(provider) and provider["provider_type"] == PROVIDER_TYPE
+    return bool(provider) and provider["provider_type"] in CRYPTO_TYPES
 
 
-def default_config_json() -> str:
-    return json.dumps(DEFAULT_CONFIG, ensure_ascii=False, indent=2)
+def default_config(provider_type: str = PROVIDER_TYPE) -> dict:
+    return dict(BSC_DEFAULT_CONFIG if provider_type == BSC_PROVIDER_TYPE else DEFAULT_CONFIG)
+
+
+def default_config_json(provider_type: str = PROVIDER_TYPE) -> str:
+    return json.dumps(default_config(provider_type), ensure_ascii=False, indent=2)
+
+
+def network(provider_type: str) -> dict:
+    return NETWORKS.get(provider_type, NETWORKS[PROVIDER_TYPE])
 
 
 # ---------------------------------------------------------------- 地址与配置
@@ -119,21 +158,36 @@ def is_valid_tron_address(address: str) -> bool:
     return hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4] == checksum
 
 
-def parse_config(config_json: str | dict) -> CryptoConfig:
+_EVM_ADDRESS = re.compile(r"^0x[0-9a-fA-F]{40}$")
+
+
+def is_valid_evm_address(address: str) -> bool:
+    """0x 开头的 40 位十六进制地址（BSC / 以太坊系）。不校验大小写校验和，统一按小写比较。"""
+    return isinstance(address, str) and bool(_EVM_ADDRESS.match(address))
+
+
+def parse_config(config_json: str | dict, provider_type: str = PROVIDER_TYPE) -> CryptoConfig:
     try:
         raw = json.loads(config_json or "{}") if isinstance(config_json, str) else dict(config_json)
     except json.JSONDecodeError as exc:
         raise CryptoConfigError("配置必须是合法 JSON。") from exc
     if not isinstance(raw, dict):
         raise CryptoConfigError("配置必须是 JSON 对象。")
-    merged = {**DEFAULT_CONFIG, **raw}
+    merged = {**default_config(provider_type), **raw}
 
     address = str(merged["address"]).strip()
-    if not is_valid_tron_address(address):
-        raise CryptoConfigError("address 不是有效的 TRON 地址（应以 T 开头，34 位）。")
     contract = str(merged["token_contract"]).strip()
-    if not is_valid_tron_address(contract):
-        raise CryptoConfigError("token_contract 不是有效的 TRON 合约地址。")
+    if provider_type == BSC_PROVIDER_TYPE:
+        if not is_valid_evm_address(address):
+            raise CryptoConfigError("address 不是有效的 BSC 地址（应以 0x 开头，共 42 位）。")
+        if not is_valid_evm_address(contract):
+            raise CryptoConfigError("token_contract 不是有效的 BSC 合约地址。")
+        address, contract = address.lower(), contract.lower()
+    else:
+        if not is_valid_tron_address(address):
+            raise CryptoConfigError("address 不是有效的 TRON 地址（应以 T 开头，34 位）。")
+        if not is_valid_tron_address(contract):
+            raise CryptoConfigError("token_contract 不是有效的 TRON 合约地址。")
     try:
         rate = Decimal(str(merged["cny_per_usdt"]).strip())
         step = Decimal(str(merged["amount_step"]).strip())
@@ -149,6 +203,24 @@ def parse_config(config_json: str | dict) -> CryptoConfig:
         raise CryptoConfigError("amount_step 最多 6 位小数。")
     if not 1 <= max_slots <= 1000:
         raise CryptoConfigError("max_slots 必须在 1 到 1000 之间。")
+    if provider_type == BSC_PROVIDER_TYPE:
+        rpc_url = str(merged["rpc_url"]).strip()
+        if not rpc_url.startswith("https://"):
+            raise CryptoConfigError("rpc_url 必须是 https 地址。")
+        try:
+            decimals = int(merged["token_decimals"])
+            block_range = int(merged["block_range"])
+        except (TypeError, ValueError) as exc:
+            raise CryptoConfigError("token_decimals、block_range 必须是整数。") from exc
+        if not USDT_DECIMALS <= decimals <= 36:
+            raise CryptoConfigError("token_decimals 应在 6 到 36 之间（BSC 上的 USDT 是 18）。")
+        if not 100 <= block_range <= 100000:
+            raise CryptoConfigError("block_range 应在 100 到 100000 之间。")
+        return CryptoConfig(
+            address=address, cny_per_usdt=rate, step_units=int(step_units), max_slots=max_slots,
+            api_key="", api_base=rpc_url, token_contract=contract,
+            network=BSC_PROVIDER_TYPE, token_decimals=decimals, block_range=block_range,
+        )
     api_base = str(merged["api_base"]).strip().rstrip("/")
     if not api_base.startswith("https://"):
         raise CryptoConfigError("api_base 必须是 https 地址。")
@@ -213,7 +285,76 @@ def allocate_amount(
 
 
 def fetch_transfers(cfg: CryptoConfig, min_time: datetime) -> list[Transfer]:
-    """拉取收款地址自 min_time 起已确认的 USDT 入账（TronGrid v1 接口）。"""
+    """拉取收款地址自 min_time 起已确认的 USDT 入账。"""
+    if cfg.network == BSC_PROVIDER_TYPE:
+        return fetch_bep20_transfers(cfg, min_time)
+    return fetch_trc20_transfers(cfg, min_time)
+
+
+def _rpc(cfg: CryptoConfig, method: str, params: list):
+    payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    request = urllib.request.Request(
+        cfg.api_base, data=payload,
+        headers={"Content-Type": "application/json", "User-Agent": "card-issuance/1.0"},
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        body = json.loads(response.read().decode("utf-8"))
+    if "error" in body:
+        raise RuntimeError(f"BSC RPC error: {body['error']}")
+    return body["result"]
+
+
+def fetch_bep20_transfers(cfg: CryptoConfig, min_time: datetime) -> list[Transfer]:
+    """BSC：用 eth_getLogs 查 USDT 合约发往收款地址的 Transfer 事件，只看已最终确认（finalized）的区块。
+
+    按出块时间估算 min_time 对应的起始区块（多留余量），再按 block_range 分段查询。
+    """
+    head = _rpc(cfg, "eth_getBlockByNumber", ["finalized", False])
+    head_number, head_time = int(head["number"], 16), int(head["timestamp"], 16)
+    seconds = max(0, head_time - int(min_time.timestamp()))
+    if seconds == 0:
+        return []
+    sample = min(head_number, 10000)
+    older = _rpc(cfg, "eth_getBlockByNumber", [hex(head_number - sample), False])
+    block_time = max(0.1, (head_time - int(older["timestamp"], 16)) / sample)
+    start = max(0, head_number - int(seconds / block_time * 1.2) - 200)
+    recipient = "0x" + "0" * 24 + cfg.address[2:]
+    transfers: list[Transfer] = []
+    for begin in range(start, head_number + 1, cfg.block_range):
+        end = min(head_number, begin + cfg.block_range - 1)
+        logs = _rpc(cfg, "eth_getLogs", [{
+            "fromBlock": hex(begin), "toBlock": hex(end), "address": cfg.token_contract,
+            "topics": [TRANSFER_TOPIC, None, recipient],
+        }])
+        for item in logs:
+            transfer = _parse_bep20_log(item, cfg, min_time)
+            if transfer:
+                transfers.append(transfer)
+    return transfers
+
+
+def _parse_bep20_log(item: dict, cfg: CryptoConfig, min_time: datetime) -> Transfer | None:
+    try:
+        topics = item["topics"]
+        if item.get("removed") or str(item["address"]).lower() != cfg.token_contract or len(topics) != 3:
+            return None
+        if topics[0].lower() != TRANSFER_TOPIC or "0x" + topics[2][-40:].lower() != cfg.address:
+            return None
+        value = int(item["data"], 16)
+        tx_id = str(item["transactionHash"]).lower().removeprefix("0x")
+        stamp = int(item["blockTimestamp"], 16)
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    # 换算成 6 位小数的整数单位；更细的零头舍去（多付的零头不影响匹配）。
+    units = value // 10 ** (cfg.token_decimals - USDT_DECIMALS)
+    if units <= 0 or not tx_id or stamp < int(min_time.timestamp()):
+        return None
+    when = datetime.fromtimestamp(stamp, UTC).replace(microsecond=0).isoformat()
+    return Transfer(tx_id, "0x" + topics[1][-40:].lower(), cfg.address, units, when)
+
+
+def fetch_trc20_transfers(cfg: CryptoConfig, min_time: datetime) -> list[Transfer]:
+    """TRON：拉取收款地址自 min_time 起已确认的 USDT 入账（TronGrid v1 接口）。"""
     params = {
         "only_confirmed": "true",
         "only_to": "true",
@@ -263,7 +404,7 @@ def assign_event_keys(transfers: list[Transfer]) -> list[Transfer]:
 
 
 def extract_tx_hash(text: str) -> str | None:
-    """从交易号或浏览器链接（如 tronscan）中提取 64 位交易哈希。"""
+    """从交易号或浏览器链接（如 tronscan / bscscan）中提取 64 位交易哈希（BSC 的 0x 前缀去掉）。"""
     match = re.search(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])", text or "")
     return match.group(0).lower() if match else None
 
@@ -411,7 +552,7 @@ def scan_provider(provider, *, min_interval: float = 0, fetch=None) -> dict:
     按订单里保存的收款地址分别扫描：后台更换收款地址后，新订单用新地址，
     仍在付款期或迟到窗口内的旧订单继续按旧地址对账。
     """
-    cfg = parse_config(provider["config_json"])
+    cfg = parse_config(provider["config_json"], provider["provider_type"])
     late_since = (datetime.now(UTC) - LATE_SCAN_WINDOW).replace(microsecond=0).isoformat()
     open_addresses = fetch_all(
         """SELECT crypto_address AS address, MIN(created_at) AS t FROM orders
@@ -450,8 +591,8 @@ def has_open_orders(provider_code: str) -> bool:
 
 def enabled_crypto_providers():
     return fetch_all(
-        "SELECT * FROM payment_providers WHERE provider_type = ? AND is_enabled = 1",
-        (PROVIDER_TYPE,),
+        "SELECT * FROM payment_providers WHERE provider_type IN (?, ?) AND is_enabled = 1",
+        CRYPTO_TYPES,
     )
 
 

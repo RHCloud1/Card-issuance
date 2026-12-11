@@ -34,8 +34,16 @@
             </form>
         {% elif crypto_payment %}
             <div class="crypto-pay" id="cryptoPay" data-status-url="{{ url_for('checkout_status', order_no=order.order_no) }}">
+                <div class="notice error network-warning">
+                    <strong>只能用 {{ crypto_payment.network_short }} 网络转账。</strong>
+                    {% if crypto_payment.is_bsc %}
+                        提币或转账时网络必须选 <strong>BSC / BNB Smart Chain (BEP20)</strong>。以太坊（ERC20）、Polygon、Arbitrum 等网络的地址和它长得一样，钱包不会报错，但选错网络的钱不会到账，也无法自动发卡。
+                    {% else %}
+                        提币或转账时网络必须选 <strong>TRON (TRC20)</strong>。用其他网络转账不会到账，也无法自动发卡。
+                    {% endif %}
+                </div>
                 <div class="crypto-amount">
-                    <span>请转账</span>
+                    <span>到账金额</span>
                     <strong id="cryptoAmount">{{ crypto_payment.amount }}</strong>
                     <span>{{ crypto_payment.token }}</span>
                     <button class="link-button" type="button" data-copy="{{ crypto_payment.amount }}">复制金额</button>
@@ -56,8 +64,7 @@
                 </div>
                 <ul class="crypto-tips">
                     <li>到账金额必须<strong>精确等于 {{ crypto_payment.amount }} USDT</strong>，系统按金额识别订单，多付少付都无法自动发卡。</li>
-                    <li>只支持 <strong>TRC20</strong> 网络的 USDT，请勿使用 ERC20 / BEP20 等其他网络转账。</li>
-                    <li>从交易所提币时，如果手续费从提币金额中扣除，请把手续费加到提币金额上，保证到账金额准确。</li>
+                    <li>从交易所提币时，提交前看一眼页面上的<strong>「到账数量」</strong>，确认显示 {{ crypto_payment.amount }} 再提交；如果手续费从提币数量里扣，把提币数量加上手续费即可。</li>
                     <li>链上确认后通常 1 分钟内自动发卡，本页面会自动刷新，无需重复付款。</li>
                 </ul>
                 <p class="muted" id="cryptoWaiting">正在等待链上到账…</p>
