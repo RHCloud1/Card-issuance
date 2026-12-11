@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+
+{% block title %}面板付款 - {{ app_name }}{% endblock %}
+
+{% block content %}
+<section class="section">
+    <div class="section-head">
+        <h1>面板付款</h1>
+    </div>
+    {% if not enabled %}
+        <div class="notice">易支付网关未开启：在 .env 里设置 EPAY_PID 和 EPAY_KEY（至少 16 位）后重启。</div>
+    {% else %}
+        <div class="notice">
+            面板（如 Xboard）用“易支付”插件跳过来付款，到账后本站回调面板开通订单。
+            价格表：{{ price_map or "未设置" }}；其他金额按 1 USDT = {{ rate }} 元换算，向上取到 {{ round_to }} USDT。
+            回调失败会自动重试；过期后才到账的付款不会自动回调，请在「订单」里核实后确认收款。
+        </div>
+    {% endif %}
+    <table>
+        <thead>
+            <tr>
+                <th>时间 (UTC)</th>
+                <th>面板订单号</th>
+                <th>金额</th>
+                <th>USDT</th>
+                <th>状态</th>
+                <th>本站订单</th>
+                <th>回调</th>
+                <th>最近一次结果</th>
+                <th></th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for r in rows %}
+                <tr>
+                    <td>{{ r.created_at }}</td>
+                    <td><code>{{ r.out_trade_no }}</code></td>
+                    <td>￥{{ r.money }}</td>
+                    <td>{{ "%.2f"|format(r.usdt_cents / 100) }}</td>
+                    <td>{{ "已付款" if r.status == "paid" else "待付款" }}</td>
+                    <td>{% if r.order_no %}<code>{{ r.order_no }}</code>{% endif %}</td>
+                    <td>{{ {"none": "-", "pending": "等待重试", "done": "已送达", "failed": "失败"}[r.notify_status] }}{% if r.notify_attempts %}（{{ r.notify_attempts }} 次）{% endif %}</td>
+                    <td><small>{{ r.last_notify_result }}</small></td>
+                    <td>
+                        {% if r.status == "paid" %}
+                            <form method="post" action="{{ url_for('admin_gateway_notify', request_id=r.id) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="link-button" type="submit">重发回调</button>
+                            </form>
+                        {% endif %}
+                    </td>
+                </tr>
+            {% else %}
+                <tr><td colspan="9">暂无面板付款记录。</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</section>
+{% endblock %}

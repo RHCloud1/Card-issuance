@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS orders (
     created_at TEXT NOT NULL,
     paid_at TEXT,
     completed_at TEXT,
+    gateway_request_id INTEGER,
     CHECK (quantity >= 1),
     CHECK (amount_cents >= 0),
     CHECK (status IN ('pending', 'fulfilled', 'expired', 'abnormal'))
@@ -176,3 +177,30 @@ ON support_tickets(contact);
 
 CREATE INDEX IF NOT EXISTS idx_support_tickets_status
 ON support_tickets(status);
+
+-- 易支付网关：面板（如 Xboard）提交的付款请求。一条请求可能对应多张网关订单（换网络时）。
+CREATE TABLE IF NOT EXISTS gateway_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token TEXT NOT NULL UNIQUE,
+    pid TEXT NOT NULL,
+    out_trade_no TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    money TEXT NOT NULL,
+    money_cents INTEGER NOT NULL,
+    usdt_cents INTEGER NOT NULL,
+    pay_type TEXT NOT NULL DEFAULT '',
+    notify_url TEXT NOT NULL,
+    return_url TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    order_no TEXT,
+    notify_status TEXT NOT NULL DEFAULT 'none',
+    notify_attempts INTEGER NOT NULL DEFAULT 0,
+    next_notify_at TEXT,
+    last_notify_result TEXT NOT NULL DEFAULT '',
+    notified_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (pid, out_trade_no),
+    CHECK (status IN ('open', 'paid')),
+    CHECK (notify_status IN ('none', 'pending', 'done', 'failed'))
+);

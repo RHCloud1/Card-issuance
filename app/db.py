@@ -68,6 +68,7 @@ COLUMN_MIGRATIONS = [
     ("orders", "currency", "TEXT NOT NULL DEFAULT 'CNY'"),
     ("orders", "client_ip", "TEXT NOT NULL DEFAULT ''"),
     ("admin_users", "session_version", "INTEGER NOT NULL DEFAULT 1"),
+    ("orders", "gateway_request_id", "INTEGER"),
 ]
 
 
@@ -80,6 +81,9 @@ def migrate_db(db: sqlite3.Connection) -> None:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         db.execute(
             "CREATE INDEX IF NOT EXISTS idx_orders_client_ip ON orders(client_ip, status)"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_orders_gateway ON orders(gateway_request_id, status)"
         )
         db.execute(
             """CREATE INDEX IF NOT EXISTS idx_orders_crypto_amount

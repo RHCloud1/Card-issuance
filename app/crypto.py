@@ -648,6 +648,9 @@ def start_background_watcher(app, interval: float) -> None:
             try:
                 with app.app_context():
                     scan_all(min_interval=interval * 0.8)
+                    from . import gateway  # 避免循环导入
+
+                    gateway.process_notifications()
             except Exception:
                 app.logger.exception("USDT watcher iteration failed")
 

@@ -6,9 +6,11 @@
 <section class="section narrow">
     <h1>订单 {{ order.order_no }}</h1>
     <div class="status {{ order.status }}">{{ order.status }}</div>
+    {% if not gateway_req %}
     <div class="notice">
         请保存订单号和下单联系邮箱。后续可通过订单查询页面再次查看订单和卡密。
     </div>
+    {% endif %}
 
     <div class="summary-line">
         <span>商品</span>
@@ -76,6 +78,10 @@
                 当前支付通道尚未接入真实网关。后续会在这里跳转到支付宝/微信收银台。
             </div>
         {% endif %}
+    {% elif order.status == "fulfilled" and gateway_req %}
+        <div class="notice">付款成功，面板订单正在开通，几秒后自动返回面板。</div>
+        <a class="button" id="gatewayReturn" href="{{ gateway_req.return_url }}">返回面板</a>
+        <script>setTimeout(function () { window.location.href = document.getElementById("gatewayReturn").href; }, 3000);</script>
     {% elif order.status == "fulfilled" %}
         {% if reveal_cards %}
             <h2>卡密</h2>
@@ -89,7 +95,7 @@
         <div class="notice error">订单异常：{{ order.error_message or "请联系管理员处理。" }}</div>
     {% endif %}
 
-    {% if not reveal_cards %}
+    {% if not reveal_cards and not gateway_req %}
         <form class="form" method="post">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <label>

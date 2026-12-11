@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+
+{% block title %}USDT 付款 - {{ app_name }}{% endblock %}
+
+{% block content %}
+<section class="section narrow">
+    <h1>USDT 付款</h1>
+    <div class="summary-line">
+        <span>订单</span>
+        <strong>{{ req.name or req.out_trade_no }}</strong>
+    </div>
+    <div class="summary-line">
+        <span>订单金额</span>
+        <strong>￥{{ req.money }}</strong>
+    </div>
+    <div class="summary-line">
+        <span>需付</span>
+        <strong>{{ usdt }} USDT</strong>
+    </div>
+
+    {% if req.status == "paid" %}
+        <div class="notice">这笔订单已经付款成功。</div>
+        <a class="button" href="{{ req.return_url }}">返回面板</a>
+    {% elif not providers %}
+        <div class="notice error">暂时没有可用的付款网络，请稍后再试或联系客服。</div>
+    {% else %}
+        {% if pending %}
+            <div class="notice">
+                你已经选择过 {{ networks.get(pending.payment_provider, {}).get("label", pending.payment_provider) }} 付款。
+                <a href="{{ url_for('checkout', order_no=pending.order_no) }}">继续付款</a>；换网络会作废之前的付款信息，已经转账的请不要换。
+            </div>
+        {% endif %}
+        <p>请选择你转账用的网络（实际付款金额可能多出几分，用来区分订单，以下一页显示的为准）：</p>
+        <form class="form" method="post" action="{{ url_for('epay_gateway_pay', token=req.token) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            {% for p in providers %}
+                <button class="button{% if not loop.first %} secondary{% endif %}" type="submit" name="payment_provider" value="{{ p.code }}">
+                    {{ networks[p.code].label }}
+                </button>
+            {% endfor %}
+        </form>
+        <p class="muted">网络一定要选对：TRC20 地址以 T 开头，BEP20（BSC）地址以 0x 开头。选错网络的转账无法自动到账。</p>
+    {% endif %}
+</section>
+{% endblock %}

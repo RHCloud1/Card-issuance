@@ -25,6 +25,7 @@ from flask import (
 
 from . import crypto
 from .db import close_db, fetch_all, fetch_one, get_db, init_db, is_database_busy, utcnow
+from . import gateway
 from .formatting import CURRENCIES, cents_to_yuan, format_money, normalize_currency, yuan_to_cents
 from .security import (
     authorize_order,
@@ -65,6 +66,8 @@ def create_app() -> Flask:
         # 人民币计价的商品能否用 USDT 按汇率换算付款；关掉后 USDT 只收 USD / USDT 计价的商品。
         ALLOW_USDT_FOR_CNY=os.getenv("ALLOW_USDT_FOR_CNY", "1").strip().lower()
         in {"1", "true", "yes", "on"},
+        # 易支付网关（给 Xboard 等面板用）：EPAY_PID / EPAY_KEY 都设置了才开启，见 app/gateway.py。
+        **gateway.load_config(os.environ),
         # 防止匿名访客用未付款订单占光库存：同一邮箱 / 同一 IP 同时待付款的订单数，
         # 以及同一 IP 每小时最多下单次数。
         ORDER_MAX_PENDING_PER_CONTACT=int(os.getenv("ORDER_MAX_PENDING_PER_CONTACT", "2")),
@@ -109,7 +112,8 @@ def create_app() -> Flask:
 
     @app.before_request
     def protect_forms():
-        exempt = {"payment_notify_placeholder"}
+        # 易支付下单请求由面板签名，不带本站的 CSRF 令牌。
+        exempt = {"payment_notify_placeholder", "epay_submit"}
         if request.method == "POST" and request.endpoint not in exempt:
             require_csrf()
 
@@ -120,7 +124,7 @@ def create_app() -> Flask:
 
     @app.after_request
     def protect_order_responses(response):
-        if request.endpoint in {"checkout", "order_query", "checkout_status"} or (
+        if request.endpoint in {"checkout", "order_query", "checkout_status", "epay_gateway"} or (
             request.endpoint or ""
         ).startswith("admin_"):
             response.headers["Cache-Control"] = "no-store"
@@ -286,6 +290,7 @@ def create_app() -> Flask:
             order=order,
             provider=provider,
             crypto_payment=crypto_payment,
+            gateway_req=gateway.request_for_order(order),
             reveal_cards=can_reveal_order(order),
             mock_payment_available=bool(
                 app.config["ENABLE_MOCK_PAYMENTS"]
@@ -780,6 +785,24 @@ def create_app() -> Flask:
             tx_urls=tx_urls,
         )
 
+    @app.route(f"{admin_path}/gateway")
+    @login_required
+    def admin_gateway():
+        return render_template(
+            "admin/gateway.html", rows=gateway.admin_rows(), enabled=gateway.enabled(),
+            price_map=app.config["EPAY_PRICE_MAP"], rate=app.config["EPAY_CNY_PER_USDT"],
+            round_to=app.config["EPAY_ROUND_TO"],
+        )
+
+    @app.post(f"{admin_path}/gateway/<int:request_id>/notify")
+    @login_required
+    def admin_gateway_notify(request_id: int):
+        if gateway.process_notifications(force_id=request_id):
+            flash("已回调面板，面板返回 success。", "success")
+        else:
+            flash("回调失败，详见列表里的“最近一次结果”。", "error")
+        return redirect(url_for("admin_gateway"))
+
     @app.post(f"{admin_path}/crypto-transfers/scan")
     @login_required
     def admin_crypto_scan():
@@ -911,6 +934,7 @@ def create_app() -> Flask:
     with app.app_context():
         bootstrap()
 
+    gateway.register(app)
     crypto.start_background_watcher(app, app.config["CRYPTO_WATCH_INTERVAL"])
     return app
 
@@ -1473,7 +1497,7 @@ def fulfill_order(
         elif order["status"] in {"expired", "abnormal"} and (
             admin_override or (order["status"] == "expired" and paid_at and on_time)
         ):
-            if not reserve_cards_again(order, now):
+            if not order["gateway_request_id"] and not reserve_cards_again(order, now):
                 mark_order_abnormal(
                     order, "已收到付款，但原预占卡密已释放且库存不足，请补货后手动补单。",
                     trade_no, now,
@@ -1492,6 +1516,13 @@ def fulfill_order(
         if order["amount_cents"] != amount_cents:
             mark_order_abnormal(order, "支付金额与订单金额不一致。", trade_no, now)
             settle(False)
+            return get_order_or_404(order_no)
+        if order["gateway_request_id"]:
+            # 面板（易支付网关）订单：没有卡密，记为已付并回调面板。
+            notify = gateway.on_paid(db, order, trade_no, now)
+            settle(notify)
+            if notify:
+                gateway.notify_soon(current_app._get_current_object())
             return get_order_or_404(order_no)
 
         cards = db.execute(
