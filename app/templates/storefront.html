@@ -56,12 +56,16 @@
                     </div>
                     <div class="product-meta">
                         <strong>{{ product.price_cents|money(product.currency) }}</strong>
-                        <span>库存 {{ product.stock or 0 }}</span>
+                        {% if show_stock %}
+                            <span>库存 {{ product.stock or 0 }}</span>
+                        {% elif (product.stock or 0) < 1 %}
+                            <span>已售罄</span>
+                        {% endif %}
                     </div>
                     {% if (product.stock or 0) > 0 %}
                         <a class="button" href="{{ url_for('buy', product_id=product.id) }}">购买</a>
                     {% else %}
-                        <button class="button disabled" disabled>库存不足</button>
+                        <button class="button disabled" disabled>{{ "库存不足" if show_stock else "已售罄" }}</button>
                     {% endif %}
                 </article>
             {% endfor %}

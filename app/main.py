@@ -67,6 +67,8 @@ def create_app() -> Flask:
         # 人民币计价的商品能否用 USDT 按汇率换算付款；关掉后 USDT 只收 USD / USDT 计价的商品。
         ALLOW_USDT_FOR_CNY=os.getenv("ALLOW_USDT_FOR_CNY", "1").strip().lower()
         in {"1", "true", "yes", "on"},
+        # 前台是否显示库存数量；关掉后只在售罄时显示“已售罄”。
+        SHOW_STOCK=os.getenv("SHOW_STOCK", "1").strip().lower() in {"1", "true", "yes", "on"},
         # 易支付网关（给 Xboard 等面板用）：EPAY_PID / EPAY_KEY 都设置了才开启，见 app/gateway.py。
         **gateway.load_config(os.environ),
         # 防止匿名访客用未付款订单占光库存：同一邮箱 / 同一 IP 同时待付款的订单数，
@@ -109,6 +111,7 @@ def create_app() -> Flask:
             "csrf_token": csrf_token,
             "is_admin_area": endpoint.startswith("admin_"),
             "currencies": CURRENCIES,
+            "show_stock": app.config["SHOW_STOCK"],
         }
 
     @app.before_request
@@ -333,7 +336,7 @@ def create_app() -> Flask:
         请求一次节流的链上扫描，不占用当前 Web worker。"""
         order = get_order_or_404(order_no)
         if order["status"] == "pending" and order["crypto_amount"]:
-            crypto.request_background_scan(app, order["payment_provider"], min_interval=10)
+            crypto.request_background_scan(app, order["payment_provider"], min_interval=5)
         return jsonify({"status": order["status"]})
 
     @app.post("/payments/<provider_code>/notify")

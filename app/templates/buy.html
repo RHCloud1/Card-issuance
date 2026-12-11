@@ -11,15 +11,17 @@
         <span>单价</span>
         <strong>{{ product.price_cents|money(product.currency) }}</strong>
     </div>
+    {% if show_stock %}
     <div class="summary-line">
         <span>库存</span>
         <strong>{{ stock }}</strong>
     </div>
+    {% endif %}
 
     {% if not providers %}
         <div class="notice error">当前暂无可用支付方式，请稍后再试或联系站点客服。</div>
     {% elif stock < 1 %}
-        <div class="notice">该商品暂时缺货，请稍后再试。</div>
+        <div class="notice">该商品已售罄，请稍后再来或选择其他商品。</div>
     {% endif %}
 
     <form class="form" method="post" action="{{ url_for('create_order_route') }}">

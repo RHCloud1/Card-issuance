@@ -764,4 +764,21 @@ class FaviconTests(CryptoTestBase):
         self.assertEqual(ico.status_code, 200)
         self.assertEqual(ico.data[:4], b"\x00\x00\x01\x00")
         ico.close()
-        self.assertIn(b"<svg", self.client.get("/static/favicon.svg").data)
+        svg = self.client.get("/static/favicon.svg")
+        self.assertIn(b"<svg", svg.data)
+        svg.close()
+
+
+class StockDisplayTests(CryptoTestBase):
+    def test_stock_can_be_hidden(self):
+        self.assertIn("库存", self.client.get(f"/buy/{self.product}").get_data(as_text=True))
+        with patch.dict(os.environ, {"SHOW_STOCK": "0"}):
+            hidden = create_app()
+        hidden.config.update(TESTING=True)
+        client = hidden.test_client()
+        self.assertNotIn("库存", client.get("/").get_data(as_text=True))
+        self.assertNotIn("库存", client.get(f"/buy/{self.product}").get_data(as_text=True))
+        self.execute("UPDATE cards SET status = 'sold'")
+        self.assertIn("已售罄", client.get("/").get_data(as_text=True))
+        self.assertIn("已售罄", client.get(f"/buy/{self.product}").get_data(as_text=True))
+

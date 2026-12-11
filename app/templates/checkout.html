@@ -71,7 +71,7 @@
                 <ul class="crypto-tips">
                     <li>到账金额必须<strong>精确等于 {{ crypto_payment.amount }} USDT</strong>，系统按金额识别订单，多付少付都无法自动发卡。</li>
                     <li>从交易所提币时，提交前看一眼页面上的<strong>「到账数量」</strong>，确认显示 {{ crypto_payment.amount }} 再提交；如果手续费从提币数量里扣，把提币数量加上手续费即可。</li>
-                    <li>链上确认后通常 1 分钟内自动发卡，本页面会自动刷新，无需重复付款。</li>
+                    <li>付款后需要等区块确认：<strong>BSC 一般十几秒，TRC20 约 1 分钟</strong>。确认后自动{{ "开通" if gateway_req else "发卡" }}，本页面会自动刷新，请不要关闭页面，也不要重复付款。</li>
                 </ul>
                 <p class="muted" id="cryptoWaiting">正在等待链上到账…</p>
             </div>
@@ -139,6 +139,7 @@
         var url = box.getAttribute("data-status-url");
         var waiting = document.getElementById("cryptoWaiting");
         var checks = 0;
+        var started = Date.now();
         function poll() {
             fetch(url, { headers: { "Accept": "application/json" }, cache: "no-store" })
                 .then(function (response) { return response.json(); })
@@ -148,8 +149,8 @@
                         return;
                     }
                     checks += 1;
-                    waiting.textContent = "正在等待链上到账…（已检查 " + checks + " 次）";
-                    setTimeout(poll, 10000);
+                    waiting.textContent = "正在等待链上到账…（已等待 " + Math.round((Date.now() - started) / 1000) + " 秒，确认后会自动刷新）";
+                    setTimeout(poll, 5000);
                 })
                 .catch(function () { setTimeout(poll, 15000); });
         }
