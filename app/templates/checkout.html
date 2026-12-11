@@ -27,7 +27,11 @@
 
     {% if order.status == "pending" %}
         <div class="notice">
-            请在 {{ order.expires_at }} 前完成支付。订单过期后预占卡密会自动释放。
+            {% if gateway_req %}
+                请在 {{ order.expires_at }} 前完成付款。超时还没付的话，回到面板重新点「结账」即可；已经转账的请不要重复付款。
+            {% else %}
+                请在 {{ order.expires_at }} 前完成支付。订单过期后预占卡密会自动释放。
+            {% endif %}
         </div>
         {% if mock_payment_available %}
             <form method="post" action="{{ url_for('mock_payment_succeed', order_no=order.order_no) }}">
