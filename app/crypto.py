@@ -38,10 +38,13 @@ MAINNET_USDT_CONTRACT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
 DEFAULT_API_BASE = "https://api.trongrid.io"
 # 订单过期后仍继续扫描一段时间，用来识别“按时付款但扫描滞后”和“迟到付款”。
 LATE_SCAN_WINDOW = timedelta(hours=6)
-# 一个唯一金额被任何订单（含已完成、已过期）使用后，这段时间内不会再分给新订单。
+# 一个唯一金额用过之后，要过一段时间才再分给新订单（待支付的订单一直占着）。
 # 否则旧买家的重复付款或迟到付款会和复用同一金额的新订单混淆，把卡发给新买家。
-# 小规模店铺 7 天内同一价位很难用满 max_slots 个尾数。
-SLOT_COOLDOWN = timedelta(days=7)
+# 冷却越短，整数金额（不带尾数）越容易拿到，所以分两种：
+# 已付款的订单，重复付款一般发生在付款后不久；
+PAID_SLOT_COOLDOWN = timedelta(days=1)
+# 没付款就过期的订单，过期后还会继续认 LATE_SCAN_WINDOW 的迟到付款，再留足余量。
+UNPAID_SLOT_COOLDOWN = timedelta(days=2)
 
 DEFAULT_CONFIG = {
     "address": "",
@@ -185,14 +188,18 @@ def allocate_amount(
     base = amount * UNIT
     base_units = int((base / cfg.step_units).to_integral_value(rounding=ROUND_UP)) * cfg.step_units
     base_units = max(base_units, cfg.step_units)
-    cooldown_since = (datetime.now(UTC) - SLOT_COOLDOWN).replace(microsecond=0).isoformat()
+    now = datetime.now(UTC).replace(microsecond=0)
+    paid_since = (now - PAID_SLOT_COOLDOWN).isoformat()
+    unpaid_since = (now - UNPAID_SLOT_COOLDOWN).isoformat()
     used = {
         row["crypto_amount"]
         for row in db.execute(
             """SELECT crypto_amount FROM orders
                WHERE payment_provider = ? AND crypto_address = ? AND crypto_amount IS NOT NULL
-                 AND (status = 'pending' OR created_at > ? OR expires_at > ?)""",
-            (provider_code, cfg.address, cooldown_since, cooldown_since),
+                 AND (status = 'pending'
+                      OR (status = 'fulfilled' AND COALESCE(paid_at, created_at) > ?)
+                      OR (status != 'fulfilled' AND expires_at > ?))""",
+            (provider_code, cfg.address, paid_since, unpaid_since),
         )
     }
     for slot in range(cfg.max_slots):

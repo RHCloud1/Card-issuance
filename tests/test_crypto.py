@@ -100,16 +100,19 @@ class CryptoTestBase(unittest.TestCase):
     def token(self, client, page):
         return FormTokens(client.get(page).get_data(as_text=True)).token
 
-    def place_order(self, client=None, quantity=1):
+    def post_order(self, client=None, quantity=1, provider="usdt_trc20"):
         client = client or self.client
-        response = client.post("/orders", data={
+        return client.post("/orders", data={
             "product_id": str(self.product),
             "quantity": str(quantity),
             "contact": "buyer@example.com",
             "query_password": "buyer-password",
-            "payment_provider": "usdt_trc20",
+            "payment_provider": provider,
             "csrf_token": self.token(client, f"/buy/{self.product}"),
         })
+
+    def place_order(self, client=None, quantity=1):
+        response = self.post_order(client, quantity)
         self.assertEqual(response.status_code, 302, response.get_data(as_text=True))
         return response.location.rsplit("/", 1)[1]
 
@@ -281,6 +284,33 @@ class CryptoPaymentTests(CryptoTestBase):
         self.assertEqual(self.client.get(f"/checkout/{order_no}/status").get_json(),
                          {"status": "fulfilled"})
 
+    def test_amount_of_expired_order_is_reused_after_two_days(self):
+        first = self.place_order()
+        units = self.order_row(first)["crypto_amount"]
+        # 过期 1 天：还在冷却，新订单拿下一个尾数
+        self.backdate(first, created_ago=timedelta(days=1, minutes=15), expires_ago=timedelta(days=1))
+        with self.app.app_context():
+            expire_stale_orders()
+        second = self.place_order()
+        self.assertNotEqual(self.order_row(second)["crypto_amount"], units)
+        # 过期超过 2 天：同一金额可以再用
+        for order_no in (first, second):
+            self.backdate(order_no, created_ago=timedelta(days=2, hours=1), expires_ago=timedelta(days=2, minutes=1))
+        with self.app.app_context():
+            expire_stale_orders()
+        third = self.place_order()
+        self.assertEqual(self.order_row(third)["crypto_amount"], units)
+
+    def test_amount_of_paid_order_is_reused_after_one_day(self):
+        first = self.place_order()
+        units = self.order_row(first)["crypto_amount"]
+        self.scan(self.transfer(units))
+        self.assertEqual(self.order_row(first)["status"], "fulfilled")
+        long_ago = iso(datetime.now(UTC) - timedelta(days=1, hours=1))
+        self.execute("UPDATE orders SET created_at = ?, paid_at = ? WHERE order_no = ?", (long_ago, long_ago, first))
+        second = self.place_order()
+        self.assertEqual(self.order_row(second)["crypto_amount"], units)
+
     def test_late_payment_is_not_given_to_new_order_reusing_amount(self):
         old = self.place_order()
         units = self.order_row(old)["crypto_amount"]
@@ -416,6 +446,38 @@ class CurrencyAndLoginTests(CryptoTestBase):
                 self.assertLess(order["crypto_amount"], 12_400_000)
                 page = self.client.get(f"/checkout/{order_no}").get_data(as_text=True)
                 self.assertIn("12.34", page)
+
+    def test_usdt_priced_product_is_paid_only_with_usdt(self):
+        # 整数 U 价：3.00 USDT 就收 3.00，不经过汇率
+        self.execute("UPDATE products SET currency = 'USDT', price_cents = 300 WHERE id = ?", (self.product,))
+        self.execute("UPDATE payment_providers SET is_enabled = 1 WHERE code = 'alipay'")
+        page = self.client.get(f"/buy/{self.product}").get_data(as_text=True)
+        self.assertIn('value="usdt_trc20"', page)
+        self.assertNotIn('value="alipay"', page)
+        self.assertEqual(self.order_row(self.place_order())["crypto_amount"], 3_000_000)
+        # 绕过页面直接提交人民币通道也不行
+        self.post_order(self.app.test_client(), provider="alipay")
+        self.assertEqual(len(self.rows("SELECT * FROM orders")), 1)
+
+    def test_cny_product_can_be_kept_off_usdt(self):
+        self.execute("UPDATE payment_providers SET is_enabled = 1 WHERE code = 'alipay'")
+        # 默认：人民币商品两种都能付
+        page = self.client.get(f"/buy/{self.product}").get_data(as_text=True)
+        self.assertIn('value="usdt_trc20"', page)
+        with patch.dict(os.environ, {"ALLOW_USDT_FOR_CNY": "0"}):
+            isolated = create_app()
+        isolated.config.update(TESTING=True)
+        client = isolated.test_client()
+        page = client.get(f"/buy/{self.product}").get_data(as_text=True)
+        self.assertNotIn('value="usdt_trc20"', page)
+        self.assertIn('value="alipay"', page)
+        response = client.post("/orders", data={
+            "product_id": str(self.product), "quantity": "1", "contact": "buyer@example.com",
+            "query_password": "buyer-password", "payment_provider": "usdt_trc20",
+            "csrf_token": FormTokens(page).token,
+        }, follow_redirects=True)
+        self.assertIn("不支持这种支付方式", response.get_data(as_text=True))
+        self.assertEqual(len(self.rows("SELECT * FROM orders")), 0)
 
     def test_admin_can_choose_product_currency(self):
         admin = self.admin_client()

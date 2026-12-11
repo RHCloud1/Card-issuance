@@ -62,6 +62,9 @@ def create_app() -> Flask:
         TRUSTED_PROXY_COUNT=int(os.getenv("TRUSTED_PROXY_COUNT", "0")),
         # 后台自动扫描 USDT 入账的间隔秒数；0 表示关闭（仅订单页轮询和后台手动扫描）。
         CRYPTO_WATCH_INTERVAL=float(os.getenv("CRYPTO_WATCH_INTERVAL", "0") or 0),
+        # 人民币计价的商品能否用 USDT 按汇率换算付款；关掉后 USDT 只收 USD / USDT 计价的商品。
+        ALLOW_USDT_FOR_CNY=os.getenv("ALLOW_USDT_FOR_CNY", "1").strip().lower()
+        in {"1", "true", "yes", "on"},
         # 防止匿名访客用未付款订单占光库存：同一邮箱 / 同一 IP 同时待付款的订单数，
         # 以及同一 IP 每小时最多下单次数。
         ORDER_MAX_PENDING_PER_CONTACT=int(os.getenv("ORDER_MAX_PENDING_PER_CONTACT", "2")),
@@ -202,12 +205,16 @@ def create_app() -> Flask:
     def buy(product_id: int):
         product = get_product_or_404(product_id, active_only=True)
         stock = available_stock(product_id)
-        providers = fetch_all(
-            """SELECT * FROM payment_providers
-               WHERE is_enabled = 1 AND (code != 'mock' OR ?)
-               ORDER BY id ASC""",
-            (app.config["ENABLE_MOCK_PAYMENTS"],),
-        )
+        providers = [
+            provider
+            for provider in fetch_all(
+                """SELECT * FROM payment_providers
+                   WHERE is_enabled = 1 AND (code != 'mock' OR ?)
+                   ORDER BY id ASC""",
+                (app.config["ENABLE_MOCK_PAYMENTS"],),
+            )
+            if provider_accepts(provider, product["currency"])
+        ]
         return render_template(
             "buy.html",
             product=product,
@@ -1190,6 +1197,19 @@ def category_options():
     return fetch_all("SELECT * FROM categories WHERE is_active = 1 ORDER BY sort_order ASC, id ASC")
 
 
+def provider_accepts(provider, currency: str) -> bool:
+    """按商品计价币种限制付款方式。
+
+    USD / USDT 计价只能用 USDT 付（否则人民币通道会把 3.00 USDT 当 3 元收）；
+    人民币计价默认也能用 USDT 按汇率换算付，ALLOW_USDT_FOR_CNY=0 时不行。模拟支付不限。
+    """
+    if provider["code"] == "mock":
+        return True
+    if crypto.is_crypto_provider(provider):
+        return currency != "CNY" or current_app.config["ALLOW_USDT_FOR_CNY"]
+    return currency == "CNY"
+
+
 def enforce_order_limits(db, contact: str, ip: str, quantity: int = 1) -> None:
     """未付款订单会预占库存：限制每个买家同时待付款的订单数和下单频率。"""
     config = current_app.config
@@ -1267,6 +1287,8 @@ def create_order(
         ).fetchone()
         if not product:
             raise ValueError("商品不存在或已下架。")
+        if not provider_accepts(provider, product["currency"]):
+            raise ValueError("该商品不支持这种支付方式，请选择其他方式。")
         if quantity > product["buy_limit"]:
             raise ValueError(f"该商品单次最多购买 {product['buy_limit']} 件。")
         # 在写锁内检查，防止并发下单绕过限制。
