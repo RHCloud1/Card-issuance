@@ -212,6 +212,14 @@ class GatewayTests(CryptoTestBase):
         self.assertEqual((req["status"], req["notify_status"]), ("open", "none"))
         self.assertEqual(self.run_notify(), [])
 
+    def test_no_network_tells_buyer_to_cancel(self):
+        token = self.token_of(self.submit())
+        self.execute("UPDATE payment_providers SET is_enabled = 0 WHERE code IN ('usdt_trc20', 'usdt_bep20')")
+        page = self.client.get(f"/gateway/{token}").get_data(as_text=True)
+        self.assertIn("暂时无法用 USDT 付款", page)
+        self.assertIn("余额会自动退回", page)
+        self.assertIn(RETURN, page)
+
     def test_gateway_product_is_hidden(self):
         self.choose(self.token_of(self.submit()))
         product = self.rows("SELECT * FROM products WHERE name = ?", (gateway.GATEWAY_PRODUCT_NAME,))[0]

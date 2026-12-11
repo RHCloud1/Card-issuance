@@ -22,7 +22,10 @@
         <div class="notice">这笔订单已经付款成功。</div>
         <a class="button" href="{{ req.return_url }}">返回面板</a>
     {% elif not providers %}
-        <div class="notice error">暂时没有可用的付款网络，请稍后再试或联系客服。</div>
+        <div class="notice error">
+            暂时无法用 USDT 付款。请回到面板取消这笔订单，已抵扣的余额会自动退回；也可以改用礼品卡兑换余额后再下单。
+        </div>
+        <a class="button" href="{{ req.return_url }}">返回面板</a>
     {% else %}
         {% if pending %}
             <div class="notice">
@@ -40,6 +43,7 @@
             {% endfor %}
         </form>
         <p class="muted">网络一定要选对：TRC20 地址以 T 开头，BEP20（BSC）地址以 0x 开头。选错网络的转账无法自动到账。</p>
+        <p class="muted">不想付了？<a href="{{ req.return_url }}">返回面板</a>取消订单即可，已抵扣的余额会自动退回（已经转账的请不要取消）。</p>
     {% endif %}
 </section>
 {% endblock %}
