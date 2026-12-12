@@ -9,6 +9,19 @@ CREATE TABLE IF NOT EXISTS admin_users (
     created_at TEXT NOT NULL
 );
 
+-- 多前端：一个域名一个站点（见 app/sites.py）。products / orders / support_tickets 的 site_id 为 NULL 表示默认站点。
+CREATE TABLE IF NOT EXISTS sites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    domain TEXT NOT NULL UNIQUE,
+    theme TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'cards',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    CHECK (is_active IN (0, 1))
+);
+
 CREATE TABLE IF NOT EXISTS categories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -31,6 +44,7 @@ CREATE TABLE IF NOT EXISTS products (
     -- 发货方式：cards = 发卡密；telegram = 付款后生成一次性群邀请链接（见 app/telegram.py）
     delivery_type TEXT NOT NULL DEFAULT 'cards',
     tg_chat_id TEXT NOT NULL DEFAULT '',
+    site_id INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     CHECK (price_cents >= 0),
@@ -81,6 +95,7 @@ CREATE TABLE IF NOT EXISTS orders (
     completed_at TEXT,
     gateway_request_id INTEGER,
     delivery_type TEXT NOT NULL DEFAULT 'cards',
+    site_id INTEGER,
     CHECK (quantity >= 1),
     CHECK (amount_cents >= 0),
     CHECK (status IN ('pending', 'fulfilled', 'expired', 'abnormal'))
@@ -171,6 +186,7 @@ CREATE TABLE IF NOT EXISTS support_tickets (
     status TEXT NOT NULL DEFAULT 'open',
     email_verified INTEGER NOT NULL DEFAULT 0,
     admin_note TEXT NOT NULL DEFAULT '',
+    site_id INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     CHECK (status IN ('open', 'processing', 'closed'))

@@ -13,6 +13,7 @@
             <tr>
                 <th>ID</th>
                 <th>商品</th>
+                <th>站点</th>
                 <th>分类</th>
                 <th>价格</th>
                 <th>排序</th>
@@ -26,6 +27,7 @@
                 <tr>
                     <td>{{ product.id }}</td>
                     <td>{{ product.name }}</td>
+                    <td>{{ site_label(product.site_id) }}</td>
                     <td>{{ product.category_name or "-" }}</td>
                     <td>{{ product.price_cents|money(product.currency) }}</td>
                     <td>{{ product.sort_order }}</td>
@@ -49,7 +51,7 @@
                     </td>
                 </tr>
             {% else %}
-                <tr><td colspan="8">暂无商品。</td></tr>
+                <tr><td colspan="9">暂无商品。</td></tr>
             {% endfor %}
         </tbody>
     </table>

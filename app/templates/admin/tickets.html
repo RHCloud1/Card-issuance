@@ -9,6 +9,7 @@
         <thead>
             <tr>
                 <th>工单号</th>
+                <th>站点</th>
                 <th>联系邮箱</th>
                 <th>订单号</th>
                 <th>标题</th>
@@ -22,6 +23,7 @@
             {% for ticket in tickets %}
                 <tr>
                     <td><code>{{ ticket.ticket_no }}</code></td>
+                    <td>{{ site_label(ticket.site_id) }}</td>
                     <td>{{ ticket.contact }}</td>
                     <td>{{ ticket.order_no or "-" }}</td>
                     <td>{{ ticket.subject }}</td>
@@ -31,7 +33,7 @@
                     <td>{{ ticket.created_at }}</td>
                 </tr>
             {% else %}
-                <tr><td colspan="8">暂无工单。</td></tr>
+                <tr><td colspan="9">暂无工单。</td></tr>
             {% endfor %}
         </tbody>
     </table>

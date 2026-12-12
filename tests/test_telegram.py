@@ -272,6 +272,7 @@ class SiteThemeTests(CryptoTestBase):
         icon = client.get("/favicon.ico")
         self.assertEqual(icon.status_code, 200)
         self.assertEqual(icon.data, (Path(app.static_folder) / "sites/nightfall/favicon.ico").read_bytes())
+        icon.close()
         with patch.dict(os.environ, {"SITE_THEME": "unknown"}):
             self.assertEqual(create_app().config["SITE_THEME"], "")
 

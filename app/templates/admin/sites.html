@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+
+{% block title %}站点 - {{ app_name }}{% endblock %}
+
+{% block content %}
+<section class="section">
+    <div class="section-head">
+        <h1>{{ "编辑站点" if site else "站点" }}</h1>
+    </div>
+    {% if not site %}
+    <div class="notice">
+        一个后台可以挂多个店面：每个站点一个域名，有自己的站名、配色和用语；商品在「商品管理」里选所属站点，只在那个站点的域名上显示和购买。
+        订单查询只查本站的订单，买家看不出几个站是一起的。收款地址、链上对账、Telegram 机器人所有站点共用。
+        没有对上任何站点的域名（包括直接用 IP 访问）都显示默认站点。
+        {% if admin_host %}后台只在 <code>{{ admin_host }}</code> 上开放。{% else %}还没有设置后台专用域名（.env 的 ADMIN_HOST），后台在所有域名上都能打开。{% endif %}
+    </div>
+    <table>
+        <thead><tr><th>站点</th><th>域名</th><th>配色</th><th>用语</th><th>商品数</th><th>状态</th><th></th></tr></thead>
+        <tbody>
+            <tr>
+                <td>{{ default.name }} <small class="muted">（默认站点，.env 里的 APP_NAME）</small></td>
+                <td class="muted">其他所有域名</td>
+                <td>{{ themes[default.theme][0] }}</td>
+                <td>{{ kinds[default.kind].label }}</td>
+                <td>{{ product_counts.get(None, 0) }}</td>
+                <td>启用</td>
+                <td class="muted">在 .env 里改</td>
+            </tr>
+            {% for s in sites_list %}
+                <tr>
+                    <td>{{ s.name }}</td>
+                    <td><code>{{ s.domain }}</code></td>
+                    <td>{{ themes.get(s.theme, themes[""])[0] }}</td>
+                    <td>{{ kinds.get(s.kind, kinds["cards"]).label }}</td>
+                    <td>{{ product_counts.get(s.id, 0) }}</td>
+                    <td>{{ "启用" if s.is_active else "停用（域名整站 404）" }}</td>
+                    <td class="actions">
+                        <a href="{{ url_for('admin_site_edit', site_id=s.id) }}">编辑</a>
+                        <form method="post" action="{{ url_for('admin_site_delete', site_id=s.id) }}" onsubmit="return confirm('确定删除这个站点吗？');">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <button class="link-button" type="submit">删除</button>
+                        </form>
+                    </td>
+                </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    <h2>添加站点</h2>
+    {% endif %}
+    <form class="form" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <label>
+            站名
+            <input type="text" name="name" value="{{ site.name if site else '' }}" required>
+        </label>
+        <label>
+            域名
+            <input type="text" name="domain" value="{{ site.domain if site else '' }}" placeholder="shop.example.com" required>
+            <small>只填域名，不要带 https:// 和路径。域名要解析到本机，反向代理（Caddy / Nginx）里也要加上它。</small>
+        </label>
+        <label>
+            配色
+            <select name="theme">
+                {% for code, info in themes.items() %}
+                    <option value="{{ code }}" {% if (site.theme if site else '') == code %}selected{% endif %}>{{ info[0] }}</option>
+                {% endfor %}
+            </select>
+        </label>
+        <label>
+            用语
+            <select name="kind">
+                {% for code, info in kinds.items() %}
+                    <option value="{{ code }}" {% if (site.kind if site else 'cards') == code %}selected{% endif %}>{{ info.label }}（{{ info.secret }} / {{ info.password }}）</option>
+                {% endfor %}
+            </select>
+        </label>
+        <label>
+            状态
+            <select name="is_active">
+                <option value="1" {% if not site or site.is_active %}selected{% endif %}>启用</option>
+                <option value="0" {% if site and not site.is_active %}selected{% endif %}>停用（这个域名整站返回 404）</option>
+            </select>
+        </label>
+        <button class="button" type="submit">{{ "保存" if site else "添加" }}</button>
+        {% if site %}<a class="button secondary" href="{{ url_for('admin_sites') }}">返回</a>{% endif %}
+    </form>
+</section>
+{% endblock %}

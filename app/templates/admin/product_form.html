@@ -12,6 +12,16 @@
             <input type="text" name="name" value="{{ product.name if product else '' }}" required>
         </label>
         <label>
+            所属站点
+            <select name="site_id">
+                <option value="">默认站点</option>
+                {% for s in sites_list %}
+                    <option value="{{ s.id }}" {% if product and product.site_id == s.id %}selected{% endif %}>{{ s.name }}（{{ s.domain }}）{{ "" if s.is_active else "（已停用）" }}</option>
+                {% endfor %}
+            </select>
+            <small>商品只在所属站点的域名上显示和购买。站点在「站点」页管理。</small>
+        </label>
+        <label>
             分类
             <select name="category_id">
                 {% for category in categories %}

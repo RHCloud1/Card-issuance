@@ -27,6 +27,7 @@ from flask import (
 from . import crypto
 from .db import close_db, fetch_all, fetch_one, get_db, init_db, is_database_busy, utcnow
 from . import gateway
+from . import sites
 from . import telegram
 from .formatting import CURRENCIES, cents_to_yuan, format_money, normalize_currency, yuan_to_cents
 from .security import (
@@ -70,10 +71,12 @@ def create_app() -> Flask:
         in {"1", "true", "yes", "on"},
         # 前台是否显示库存数量；关掉后只在售罄时显示“已售罄”。
         SHOW_STOCK=os.getenv("SHOW_STOCK", "1").strip().lower() in {"1", "true", "yes", "on"},
-        # 站点主题：空 = 默认青绿配色和礼品卡图标；其他值见 SITE_THEMES（配色在 style.css，图标在 static/sites/<主题>/）。
-        SITE_THEME=normalize_site_theme(os.getenv("SITE_THEME", "")),
-        # 站点类型：cards = 卖卡密（默认）；telegram = 自助入群站，前台的“卡密 / 取卡密码”改叫“入群链接 / 查询密码”。
-        SITE_KIND=normalize_site_kind(os.getenv("SITE_KIND", "cards")),
+        # 默认站点的配色：空 = 青绿配色和礼品卡图标；其他值见 sites.THEMES（配色在 style.css，图标在 static/sites/<配色>/）。
+        SITE_THEME=sites.normalize_theme(os.getenv("SITE_THEME", "")),
+        # 默认站点的用语：cards = 卖卡密；telegram = 自助入群，前台的“卡密 / 取卡密码”改叫“入群链接 / 查询密码”。
+        SITE_KIND=sites.normalize_kind(os.getenv("SITE_KIND", "cards")),
+        # 后台专用域名（多前端时用，见 app/sites.py）：设置后后台只在这个域名上开放，这个域名上也只有后台。
+        ADMIN_HOST=sites.normalize_host(os.getenv("ADMIN_HOST", "")),
         # 两家店共用同一个 USDT 收款地址时，各用一半的唯一金额（even / odd，按 0.01 USDT 的个数分奇偶），
         # 互不认领对方的入账。只有一家店时保持 any。
         CRYPTO_AMOUNT_PARITY=crypto.normalize_parity(os.getenv("CRYPTO_AMOUNT_PARITY", "any")),
@@ -115,16 +118,37 @@ def create_app() -> Flask:
     def inject_globals():
         endpoint = request.endpoint or ""
         return {
-            "app_name": app.config["APP_NAME"],
+            "app_name": sites.current_site()["name"],
             "csrf_token": csrf_token,
             "is_admin_area": endpoint.startswith("admin_"),
             "currencies": CURRENCIES,
             "show_stock": app.config["SHOW_STOCK"],
-            "site_theme": app.config["SITE_THEME"],
-            "site_theme_color": SITE_THEMES.get(app.config["SITE_THEME"], "#166c5d"),
-            "icon_path": icon_path,
-            "words": site_words(),
+            "site_theme": sites.current_site()["theme"],
+            "site_theme_color": sites.theme_color(),
+            "icon_path": sites.icon_path,
+            "words": sites.words(),
+            "site_label": sites.site_label,
         }
+
+    @app.before_request
+    def route_by_host():
+        """后台专用域名和多站点的访问控制，放在其他钩子前面。"""
+        endpoint = request.endpoint or ""
+        if endpoint in {"static", "favicon"}:
+            return None
+        is_admin = endpoint.startswith("admin_")
+        if app.config["ADMIN_HOST"]:
+            on_admin_host = sites.is_admin_host()
+            if on_admin_host != is_admin:
+                abort(404)
+            if on_admin_host:
+                return None
+        site = sites.current_site()
+        if not site["active"] and not is_admin:
+            abort(404)
+        if endpoint in sites.DEFAULT_SITE_ONLY and site["id"] is not None:
+            abort(404)
+        return None
 
     @app.before_request
     def protect_forms():
@@ -182,15 +206,17 @@ def create_app() -> Flask:
             LEFT JOIN products p
                 ON p.category_id = c.id
                AND p.status = 'active'
+               AND p.site_id IS ?
             WHERE c.is_active = 1
             GROUP BY c.id
             HAVING product_count > 0
             ORDER BY c.sort_order ASC, c.id ASC
-            """
+            """,
+            (sites.current_site_id(),),
         )
 
-        where_parts = ["p.status = 'active'", "c.is_active = 1"]
-        params: list[object] = []
+        where_parts = ["p.status = 'active'", "c.is_active = 1", "p.site_id IS ?"]
+        params: list[object] = [sites.current_site_id()]
         if selected_category_id:
             where_parts.append("p.category_id = ?")
             params.append(selected_category_id)
@@ -225,7 +251,7 @@ def create_app() -> Flask:
 
     @app.route("/buy/<int:product_id>")
     def buy(product_id: int):
-        product = get_product_or_404(product_id, active_only=True)
+        product = get_site_product_or_404(product_id)
         stock = available_stock(product_id)
         providers = [
             provider
@@ -265,6 +291,7 @@ def create_app() -> Flask:
                 query_password=query_password,
                 provider_code=provider_code,
                 client_ip=client_ip(),
+                site_id=sites.current_site_id(),
             )
         except ValueError as exc:
             flash(str(exc), "error")
@@ -275,18 +302,18 @@ def create_app() -> Flask:
 
     @app.route("/checkout/<order_no>", methods=["GET", "POST"])
     def checkout(order_no: str):
-        order = get_order_or_404(order_no)
+        order = get_site_order_or_404(order_no)
         if request.method == "POST":
             query_password = request.form.get("query_password", "").strip()
             if can_reveal_order(order):
                 return redirect(url_for("checkout", order_no=order["order_no"]))
             if query_locked(order["contact"]):
-                flash(f"{site_words()['password']}错误次数过多，请 15 分钟后再试。", "error")
+                flash(f"{sites.words()['password']}错误次数过多，请 15 分钟后再试。", "error")
             elif check_order_password(order, query_password):
                 authorize_order(order["order_no"])
                 return redirect(url_for("checkout", order_no=order["order_no"]))
             else:
-                flash(f"{site_words()['password']}错误，请重新输入。", "error")
+                flash(f"{sites.words()['password']}错误，请重新输入。", "error")
         provider = fetch_one(
             "SELECT * FROM payment_providers WHERE code = ?",
             (order["payment_provider"],),
@@ -323,7 +350,7 @@ def create_app() -> Flask:
     def mock_payment_succeed(order_no: str):
         if not app.config["ENABLE_MOCK_PAYMENTS"]:
             abort(404)
-        order = get_order_or_404(order_no)
+        order = get_site_order_or_404(order_no)
         provider = fetch_one(
             "SELECT is_enabled FROM payment_providers WHERE code = 'mock'"
         )
@@ -349,7 +376,7 @@ def create_app() -> Flask:
     def checkout_status(order_no: str):
         """订单页轮询用：只读数据库。待支付的 USDT 订单会在后台线程里
         请求一次节流的链上扫描，不占用当前 Web worker。"""
-        order = get_order_or_404(order_no)
+        order = get_site_order_or_404(order_no)
         if order["status"] == "pending" and order["crypto_amount"]:
             crypto.request_background_scan(app, order["payment_provider"], min_interval=5)
         result = {"status": order["status"]}
@@ -374,7 +401,7 @@ def create_app() -> Flask:
             if not is_valid_email(contact):
                 flash("请填写有效联系邮箱。", "error")
             elif not query_password:
-                flash(f"请填写下单时设置的{site_words()['password']}。", "error")
+                flash(f"请填写下单时设置的{sites.words()['password']}。", "error")
             elif query_locked(contact):
                 flash("查询失败次数过多，请 15 分钟后再试。", "error")
             else:
@@ -382,15 +409,16 @@ def create_app() -> Flask:
                 if order_no:
                     candidates = fetch_all(
                         """SELECT * FROM orders
-                           WHERE order_no = ? AND contact = ? AND query_password_hash != ''""",
-                        (order_no, contact),
+                           WHERE order_no = ? AND contact = ? AND query_password_hash != ''
+                             AND site_id IS ?""",
+                        (order_no, contact, sites.current_site_id()),
                     )
                 else:
                     candidates = fetch_all(
                         """SELECT * FROM orders
-                           WHERE contact = ? AND query_password_hash != ''
+                           WHERE contact = ? AND query_password_hash != '' AND site_id IS ?
                            ORDER BY id DESC LIMIT ?""",
-                        (contact, QUERY_CANDIDATE_LIMIT),
+                        (contact, sites.current_site_id(), QUERY_CANDIDATE_LIMIT),
                     )
                 found_orders = [
                     order for order in candidates
@@ -407,7 +435,7 @@ def create_app() -> Flask:
                         reveal_cards[order["id"]] = True
                 else:
                     record_query_failure(contact)
-                    flash(f"没有找到匹配的订单，请核对邮箱、订单号和{site_words()['password']}。", "error")
+                    flash(f"没有找到匹配的订单，请核对邮箱、订单号和{sites.words()['password']}。", "error")
         return render_template(
             "order_query.html",
             found_orders=found_orders,
@@ -440,10 +468,10 @@ def create_app() -> Flask:
                 get_db().execute(
                     """
                     INSERT INTO support_tickets
-                        (ticket_no, contact, order_no, subject, message, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                        (ticket_no, contact, order_no, subject, message, site_id, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (ticket_no, contact, order_no, subject, message, now, now),
+                    (ticket_no, contact, order_no, subject, message, sites.current_site_id(), now, now),
                 )
                 flash(f"工单已提交，工单号 {ticket_no}。", "success")
                 return redirect(url_for("ticket_new"))
@@ -631,6 +659,7 @@ def create_app() -> Flask:
             product=None,
             categories=category_options(),
             delivery_types=telegram.DELIVERY_TYPES,
+            sites_list=sites.all_sites(),
         )
 
     @app.route(f"{admin_path}/products/<int:product_id>/edit", methods=["GET", "POST"])
@@ -650,6 +679,7 @@ def create_app() -> Flask:
             product=product,
             categories=category_options(),
             delivery_types=telegram.DELIVERY_TYPES,
+            sites_list=sites.all_sites(),
         )
 
     @app.route(f"{admin_path}/products/<int:product_id>/cards", methods=["GET", "POST"])
@@ -695,6 +725,54 @@ def create_app() -> Flask:
     def admin_orders():
         orders = fetch_all("SELECT * FROM orders ORDER BY id DESC LIMIT 200")
         return render_template("admin/orders.html", orders=orders)
+
+    @app.route(f"{admin_path}/sites", methods=["GET", "POST"])
+    @login_required
+    def admin_sites():
+        if request.method == "POST":
+            try:
+                sites.save_site(request.form)
+            except ValueError as exc:
+                flash(str(exc), "error")
+            else:
+                flash("站点已添加。记得把域名解析到本机，并在反向代理里加上这个域名。", "success")
+            return redirect(url_for("admin_sites"))
+        return render_template(
+            "admin/sites.html", sites_list=sites.all_sites(), site=None, default=sites.default_site(),
+            themes=sites.THEMES, kinds=sites.KINDS, admin_host=app.config["ADMIN_HOST"],
+            product_counts={row["site_id"]: row["n"] for row in fetch_all(
+                "SELECT site_id, COUNT(*) AS n FROM products GROUP BY site_id")},
+        )
+
+    @app.route(f"{admin_path}/sites/<int:site_id>/edit", methods=["GET", "POST"])
+    @login_required
+    def admin_site_edit(site_id: int):
+        site = fetch_one("SELECT * FROM sites WHERE id = ?", (site_id,))
+        if not site:
+            abort(404)
+        if request.method == "POST":
+            try:
+                sites.save_site(request.form, site_id)
+            except ValueError as exc:
+                flash(str(exc), "error")
+                return redirect(url_for("admin_site_edit", site_id=site_id))
+            flash("站点已更新。", "success")
+            return redirect(url_for("admin_sites"))
+        return render_template(
+            "admin/sites.html", sites_list=[], site=site, default=sites.default_site(),
+            themes=sites.THEMES, kinds=sites.KINDS, admin_host=app.config["ADMIN_HOST"], product_counts={},
+        )
+
+    @app.post(f"{admin_path}/sites/<int:site_id>/delete")
+    @login_required
+    def admin_site_delete(site_id: int):
+        try:
+            sites.delete_site(site_id)
+        except ValueError as exc:
+            flash(str(exc), "error")
+        else:
+            flash("站点已删除。", "success")
+        return redirect(url_for("admin_sites"))
 
     @app.route(f"{admin_path}/telegram", methods=["GET", "POST"])
     @login_required
@@ -1028,7 +1106,7 @@ def create_app() -> Flask:
 
     @app.get("/favicon.ico")
     def favicon():
-        return send_from_directory(app.static_folder, icon_path("favicon.ico"), max_age=86400)
+        return send_from_directory(app.static_folder, sites.icon_path("favicon.ico"), max_age=86400)
 
     gateway.register(app)
     crypto.start_background_watcher(app, app.config["CRYPTO_WATCH_INTERVAL"])
@@ -1294,43 +1372,6 @@ def normalize_contact(value: str) -> str:
     return value.strip().lower()
 
 
-# 前台用语：按站点类型（SITE_KIND）切换
-SITE_WORDS = {
-    "cards": {
-        "title": "自动发卡", "tagline": "选择商品，完成支付后自动展示卡密。",
-        "secret": "卡密", "password": "取卡密码",
-    },
-    "telegram": {
-        "title": "自助入群", "tagline": "选择套餐，付款到账后自动发放专属入群链接，进群永久有效。",
-        "secret": "入群链接", "password": "查询密码",
-    },
-}
-
-
-def normalize_site_kind(value: str | None) -> str:
-    value = (value or "cards").strip().lower()
-    return value if value in SITE_WORDS else "cards"
-
-
-def site_words() -> dict:
-    return SITE_WORDS[current_app.config.get("SITE_KIND", "cards")]
-
-
-# 站点主题 -> 浏览器顶栏颜色（theme-color）
-SITE_THEMES = {"": "#166c5d", "nightfall": "#6a3cff"}
-
-
-def normalize_site_theme(value: str | None) -> str:
-    value = (value or "").strip().lower()
-    return value if value in SITE_THEMES else ""
-
-
-def icon_path(filename: str) -> str:
-    """当前站点主题的图标文件（static 下的相对路径）。"""
-    theme = current_app.config.get("SITE_THEME", "")
-    return f"sites/{theme}/{filename}" if theme else filename
-
-
 def normalize_admin_path(value: str) -> str:
     path = (value or "/admin").strip()
     if not path.startswith("/"):
@@ -1361,6 +1402,22 @@ def get_product_or_404(product_id: int, active_only: bool = False):
 def get_order_or_404(order_no: str):
     order = fetch_one("SELECT * FROM orders WHERE order_no = ?", (order_no.upper(),))
     if not order:
+        abort(404)
+    return order
+
+
+def get_site_product_or_404(product_id: int):
+    """前台：只认本站点的上架商品。"""
+    product = get_product_or_404(product_id, active_only=True)
+    if product["site_id"] != sites.current_site_id():
+        abort(404)
+    return product
+
+
+def get_site_order_or_404(order_no: str):
+    """前台：别的站点的订单当作不存在。"""
+    order = get_order_or_404(order_no)
+    if order["site_id"] != sites.current_site_id():
         abort(404)
     return order
 
@@ -1420,6 +1477,7 @@ def create_order(
     query_password: str,
     provider_code: str,
     client_ip: str = "",
+    site_id: int | None = None,
 ) -> str:
     if quantity < 1:
         raise ValueError("购买数量必须大于 0。")
@@ -1427,7 +1485,7 @@ def create_order(
         raise ValueError("请填写有效联系邮箱。")
     # 取卡密码是查看卡密的唯一凭证，必须设置（邮箱未经验证，不能单独作为取卡依据）。
     if not (6 <= len(query_password or "") <= 20):
-        raise ValueError(f"请设置 6-20 位{site_words()['password']}。")
+        raise ValueError(f"请设置 6-20 位{sites.words()['password']}。")
     if provider_code == "mock" and not current_app.config["ENABLE_MOCK_PAYMENTS"]:
         raise ValueError("模拟支付未启用。")
 
@@ -1457,7 +1515,7 @@ def create_order(
             "SELECT * FROM products WHERE id = ? AND status = 'active'",
             (product_id,),
         ).fetchone()
-        if not product:
+        if not product or product["site_id"] != site_id:
             raise ValueError("商品不存在或已下架。")
         if not provider_accepts(provider, product["currency"]):
             raise ValueError("该商品不支持这种支付方式，请选择其他方式。")
@@ -1509,8 +1567,8 @@ def create_order(
             INSERT INTO orders
                 (order_no, product_id, product_name, quantity, contact, email,
                  query_password_hash, amount_cents, currency, status, payment_provider,
-                 crypto_amount, crypto_address, client_ip, expires_at, created_at, delivery_type)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
+                 crypto_amount, crypto_address, client_ip, expires_at, created_at, delivery_type, site_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 order_no,
@@ -1529,6 +1587,7 @@ def create_order(
                 expires_at,
                 now,
                 product["delivery_type"],
+                site_id,
             ),
         )
         order_id = cursor.lastrowid
@@ -1791,6 +1850,9 @@ def save_product(product_id: int | None = None) -> int:
     if delivery_type not in telegram.DELIVERY_TYPES:
         delivery_type = "cards"
     tg_chat_id = request.form.get("tg_chat_id", "").strip()
+    site_id = int(request.form.get("site_id") or "0") or None
+    if site_id and not fetch_one("SELECT 1 FROM sites WHERE id = ?", (site_id,)):
+        raise ValueError("所选站点不存在。")
     if not name:
         raise ValueError("商品名称不能为空。")
     if delivery_type == "telegram":
@@ -1812,7 +1874,7 @@ def save_product(product_id: int | None = None) -> int:
             UPDATE products
             SET category_id = ?, name = ?, description = ?, price_cents = ?, currency = ?,
                 status = ?, sort_order = ?, buy_limit = ?, delivery_type = ?, tg_chat_id = ?,
-                updated_at = ?
+                site_id = ?, updated_at = ?
             WHERE id = ?
             """,
             (
@@ -1826,6 +1888,7 @@ def save_product(product_id: int | None = None) -> int:
                 buy_limit,
                 delivery_type,
                 tg_chat_id,
+                site_id,
                 now,
                 product_id,
             ),
@@ -1836,8 +1899,8 @@ def save_product(product_id: int | None = None) -> int:
         """
         INSERT INTO products
             (category_id, name, description, price_cents, currency, status, sort_order,
-             buy_limit, delivery_type, tg_chat_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             buy_limit, delivery_type, tg_chat_id, site_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             category_id,
@@ -1850,6 +1913,7 @@ def save_product(product_id: int | None = None) -> int:
             buy_limit,
             delivery_type,
             tg_chat_id,
+            site_id,
             now,
             now,
         ),

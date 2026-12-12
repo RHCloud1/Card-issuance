@@ -15,7 +15,7 @@
         {% for order in recent_orders %}
             <tr>
                 <td><a href="{{ url_for('checkout', order_no=order.order_no) }}">{{ order.order_no }}</a></td>
-                <td>{{ order.product_name }} × {{ order.quantity }}</td>
+                <td>{{ order.product_name }} × {{ order.quantity }}<br><small class="muted">{{ site_label(order.site_id) }}</small></td>
                 <td>{{ order.amount_cents|money(order.currency) }}</td>
                 <td>{{ order.contact }}</td>
                 <td>
