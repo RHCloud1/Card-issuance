@@ -1,0 +1,32 @@
+// 夜幕 logo：预览图 + 导出 PNG（favicon 用圆角透明版；头像 / apple-touch 用满底方形版）
+import puppeteer from 'puppeteer-core';
+import fs from 'fs';
+const svg = fs.readFileSync('/w/logo2/logo.svg', 'utf8');
+const square = svg.replace(/ rx="116"/g, '');
+// 小尺寸（标签页图标）：票放大、去掉票根小圆点
+const small = svg.replace('transform="rotate(-10 256 256)"', 'transform="translate(256 256) rotate(-10) scale(1.2) translate(-256 -256)"')
+                 .replace(/\n\s*<g fill="#000">[\s\S]*?<\/g>/, '')
+                 .replace('<!-- 夜幕主题标志', '<!-- 小尺寸版（网站图标）。夜幕主题标志');
+fs.writeFileSync('/w/logo2/out/favicon.svg', small);
+const b = await puppeteer.launch({executablePath: '/usr/bin/chromium-browser', args: ['--no-sandbox']});
+const p = await b.newPage();
+const sized = (s, n) => s.replace('<svg ', `<svg width="${n}" height="${n}" `);
+const preview = `<html><body style="margin:0;font:14px sans-serif;display:flex">
+ <div style="background:#f7f5fb;padding:24px;display:flex;gap:24px;align-items:center">${sized(svg, 220)}
+   <div style="display:flex;flex-direction:column;gap:14px;align-items:center">${sized(svg, 64)}${sized(small, 32)}${sized(small, 16)}</div></div>
+ <div style="background:#0d0b14;padding:24px;display:flex;gap:24px;align-items:center">
+   <div style="width:220px;height:220px;border-radius:50%;overflow:hidden">${sized(square, 220)}</div>
+   <div style="display:flex;flex-direction:column;gap:14px;align-items:center">
+     <div style="width:64px;height:64px;border-radius:50%;overflow:hidden">${sized(square, 64)}</div>
+     <div style="width:40px;height:40px;border-radius:50%;overflow:hidden">${sized(square, 40)}</div>${sized(small, 32)}${sized(small, 16)}</div></div>
+</body></html>`;
+await p.setViewport({width: 760, height: 268, deviceScaleFactor: 2});
+await p.setContent(preview); await new Promise(r => setTimeout(r, 300));
+await p.screenshot({path: '/w/logo2/out/preview.png'});
+for (const [name, size, src] of [['favicon-16.png', 16, small], ['favicon-32.png', 32, small], ['favicon-48.png', 48, small], ['icon-512.png', 512, svg],
+                                 ['apple-touch-icon.png', 180, square], ['avatar-640.png', 640, square]]) {
+  await p.setViewport({width: size, height: size, deviceScaleFactor: 1});
+  await p.setContent(`<html><body style="margin:0;background:transparent">${sized(src, size)}</body></html>`);
+  await p.screenshot({path: '/w/logo2/out/' + name, omitBackground: true, clip: {x: 0, y: 0, width: size, height: size}});
+}
+await b.close(); console.log('rendered');

@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import json
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 from app import crypto, telegram
@@ -251,3 +252,37 @@ class ParityTests(CryptoTestBase):
             self.assertEqual(create_app().config["CRYPTO_AMOUNT_PARITY"], "any")
         self.assertTrue(crypto.amount_parity_ok(10_005_000, "any"))
         self.assertFalse(crypto.amount_parity_ok(10_005_000, "odd"))
+
+
+class SiteThemeTests(CryptoTestBase):
+    def test_default_theme_unchanged(self):
+        page = self.client.get("/").get_data(as_text=True)
+        self.assertNotIn("data-site=", page)
+        self.assertIn("/static/favicon.svg", page)
+
+    def test_nightfall_theme_and_icons(self):
+        with patch.dict(os.environ, {"SITE_THEME": "Nightfall"}):
+            app = create_app()
+        app.config.update(TESTING=True)
+        client = app.test_client()
+        page = client.get("/").get_data(as_text=True)
+        self.assertIn('data-site="nightfall"', page)
+        self.assertIn("/static/sites/nightfall/favicon.svg", page)
+        self.assertIn('content="#6a3cff"', page)
+        icon = client.get("/favicon.ico")
+        self.assertEqual(icon.status_code, 200)
+        self.assertEqual(icon.data, (Path(app.static_folder) / "sites/nightfall/favicon.ico").read_bytes())
+        with patch.dict(os.environ, {"SITE_THEME": "unknown"}):
+            self.assertEqual(create_app().config["SITE_THEME"], "")
+
+    def test_site_kind_wording(self):
+        page = self.client.get("/order-query").get_data(as_text=True)
+        self.assertIn("取卡密码", page)
+        with patch.dict(os.environ, {"SITE_KIND": "telegram"}):
+            app = create_app()
+        app.config.update(TESTING=True)
+        client = app.test_client()
+        self.assertIn("自助入群", client.get("/").get_data(as_text=True))
+        page = client.get("/order-query").get_data(as_text=True)
+        self.assertIn("查询密码", page)
+        self.assertNotIn("取卡密码", page)

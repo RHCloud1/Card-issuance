@@ -70,6 +70,10 @@ def create_app() -> Flask:
         in {"1", "true", "yes", "on"},
         # 前台是否显示库存数量；关掉后只在售罄时显示“已售罄”。
         SHOW_STOCK=os.getenv("SHOW_STOCK", "1").strip().lower() in {"1", "true", "yes", "on"},
+        # 站点主题：空 = 默认青绿配色和礼品卡图标；其他值见 SITE_THEMES（配色在 style.css，图标在 static/sites/<主题>/）。
+        SITE_THEME=normalize_site_theme(os.getenv("SITE_THEME", "")),
+        # 站点类型：cards = 卖卡密（默认）；telegram = 自助入群站，前台的“卡密 / 取卡密码”改叫“入群链接 / 查询密码”。
+        SITE_KIND=normalize_site_kind(os.getenv("SITE_KIND", "cards")),
         # 两家店共用同一个 USDT 收款地址时，各用一半的唯一金额（even / odd，按 0.01 USDT 的个数分奇偶），
         # 互不认领对方的入账。只有一家店时保持 any。
         CRYPTO_AMOUNT_PARITY=crypto.normalize_parity(os.getenv("CRYPTO_AMOUNT_PARITY", "any")),
@@ -116,6 +120,10 @@ def create_app() -> Flask:
             "is_admin_area": endpoint.startswith("admin_"),
             "currencies": CURRENCIES,
             "show_stock": app.config["SHOW_STOCK"],
+            "site_theme": app.config["SITE_THEME"],
+            "site_theme_color": SITE_THEMES.get(app.config["SITE_THEME"], "#166c5d"),
+            "icon_path": icon_path,
+            "words": site_words(),
         }
 
     @app.before_request
@@ -273,12 +281,12 @@ def create_app() -> Flask:
             if can_reveal_order(order):
                 return redirect(url_for("checkout", order_no=order["order_no"]))
             if query_locked(order["contact"]):
-                flash("取卡密码错误次数过多，请 15 分钟后再试。", "error")
+                flash(f"{site_words()['password']}错误次数过多，请 15 分钟后再试。", "error")
             elif check_order_password(order, query_password):
                 authorize_order(order["order_no"])
                 return redirect(url_for("checkout", order_no=order["order_no"]))
             else:
-                flash("取卡密码错误，请重新输入。", "error")
+                flash(f"{site_words()['password']}错误，请重新输入。", "error")
         provider = fetch_one(
             "SELECT * FROM payment_providers WHERE code = ?",
             (order["payment_provider"],),
@@ -366,7 +374,7 @@ def create_app() -> Flask:
             if not is_valid_email(contact):
                 flash("请填写有效联系邮箱。", "error")
             elif not query_password:
-                flash("请填写下单时设置的取卡密码。", "error")
+                flash(f"请填写下单时设置的{site_words()['password']}。", "error")
             elif query_locked(contact):
                 flash("查询失败次数过多，请 15 分钟后再试。", "error")
             else:
@@ -399,7 +407,7 @@ def create_app() -> Flask:
                         reveal_cards[order["id"]] = True
                 else:
                     record_query_failure(contact)
-                    flash("没有找到匹配的订单，请核对邮箱、订单号和取卡密码。", "error")
+                    flash(f"没有找到匹配的订单，请核对邮箱、订单号和{site_words()['password']}。", "error")
         return render_template(
             "order_query.html",
             found_orders=found_orders,
@@ -1020,7 +1028,7 @@ def create_app() -> Flask:
 
     @app.get("/favicon.ico")
     def favicon():
-        return send_from_directory(app.static_folder, "favicon.ico", max_age=86400)
+        return send_from_directory(app.static_folder, icon_path("favicon.ico"), max_age=86400)
 
     gateway.register(app)
     crypto.start_background_watcher(app, app.config["CRYPTO_WATCH_INTERVAL"])
@@ -1286,6 +1294,43 @@ def normalize_contact(value: str) -> str:
     return value.strip().lower()
 
 
+# 前台用语：按站点类型（SITE_KIND）切换
+SITE_WORDS = {
+    "cards": {
+        "title": "自动发卡", "tagline": "选择商品，完成支付后自动展示卡密。",
+        "secret": "卡密", "password": "取卡密码",
+    },
+    "telegram": {
+        "title": "自助入群", "tagline": "选择套餐，付款到账后自动发放专属入群链接，进群永久有效。",
+        "secret": "入群链接", "password": "查询密码",
+    },
+}
+
+
+def normalize_site_kind(value: str | None) -> str:
+    value = (value or "cards").strip().lower()
+    return value if value in SITE_WORDS else "cards"
+
+
+def site_words() -> dict:
+    return SITE_WORDS[current_app.config.get("SITE_KIND", "cards")]
+
+
+# 站点主题 -> 浏览器顶栏颜色（theme-color）
+SITE_THEMES = {"": "#166c5d", "nightfall": "#6a3cff"}
+
+
+def normalize_site_theme(value: str | None) -> str:
+    value = (value or "").strip().lower()
+    return value if value in SITE_THEMES else ""
+
+
+def icon_path(filename: str) -> str:
+    """当前站点主题的图标文件（static 下的相对路径）。"""
+    theme = current_app.config.get("SITE_THEME", "")
+    return f"sites/{theme}/{filename}" if theme else filename
+
+
 def normalize_admin_path(value: str) -> str:
     path = (value or "/admin").strip()
     if not path.startswith("/"):
@@ -1382,7 +1427,7 @@ def create_order(
         raise ValueError("请填写有效联系邮箱。")
     # 取卡密码是查看卡密的唯一凭证，必须设置（邮箱未经验证，不能单独作为取卡依据）。
     if not (6 <= len(query_password or "") <= 20):
-        raise ValueError("请设置 6-20 位取卡密码。")
+        raise ValueError(f"请设置 6-20 位{site_words()['password']}。")
     if provider_code == "mock" and not current_app.config["ENABLE_MOCK_PAYMENTS"]:
         raise ValueError("模拟支付未启用。")
 

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN"{% if site_theme %} data-site="{{ site_theme }}"{% endif %}>
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -12,10 +12,10 @@
             }
         })();
     </script>
-    <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
-    <link rel="icon" href="{{ url_for('static', filename='favicon-32.png') }}" sizes="32x32" type="image/png">
-    <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png') }}">
-    <meta name="theme-color" content="#166c5d">
+    <link rel="icon" href="{{ url_for('static', filename=icon_path('favicon.svg')) }}" type="image/svg+xml">
+    <link rel="icon" href="{{ url_for('static', filename=icon_path('favicon-32.png')) }}" sizes="32x32" type="image/png">
+    <link rel="apple-touch-icon" href="{{ url_for('static', filename=icon_path('apple-touch-icon.png')) }}">
+    <meta name="theme-color" content="{{ site_theme_color }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>

@@ -93,7 +93,7 @@
             <h2>卡密</h2>
             <pre class="card-output">{{ order.delivered_content }}</pre>
         {% else %}
-            <div class="notice">该订单设置过取卡密码，请验证密码后查看{{ "入群链接" if order.delivery_type == "telegram" else "卡密" }}。</div>
+            <div class="notice">该订单设置过{{ words.password }}，请验证密码后查看{{ "入群链接" if order.delivery_type == "telegram" else "卡密" }}。</div>
         {% endif %}
     {% elif order.status == "expired" %}
         <div class="notice error">订单已过期，请重新下单。</div>
@@ -105,10 +105,10 @@
         <form class="form" method="post">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <label>
-                取卡密码
+                {{ words.password }}
                 <input type="password" name="query_password" autocomplete="current-password" required maxlength="20">
             </label>
-            <button class="button" type="submit">验证取卡密码</button>
+            <button class="button" type="submit">验证{{ words.password }}</button>
         </form>
     {% endif %}
 </section>

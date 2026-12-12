@@ -100,6 +100,84 @@
     --notice-line: #5c4714;
 }
 
+/* ---------- 站点主题 nightfall「夜幕」：紫色主色、珊瑚粉点缀，深色模式偏影院感（SITE_THEME=nightfall） ---------- */
+:root[data-site="nightfall"] {
+    --bg: #f7f5fb;
+    --panel: #ffffff;
+    --panel-alt: #fbfaff;
+    --text: #1b1530;
+    --muted: #6b6380;
+    --line: #e6e1f0;
+    --primary: #6a3cff;
+    --primary-dark: #5327e0;
+    --accent: #e84a6f;
+    --danger: #c0262d;
+    --success: #0f7a4a;
+    --warning: #8a5a00;
+    --shadow: 0 8px 24px rgba(40, 20, 90, 0.08);
+    --topbar: #ffffff;
+    --sidebar: #1d1533;
+    --input-bg: #ffffff;
+    --chip-bg: #fbfaff;
+    --secondary-bg: #efe9ff;
+    --code-bg: #150f26;
+    --code-text: #f6f3ff;
+    --notice-bg: #fff5f3;
+    --notice-line: #f6c3b8;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root[data-site="nightfall"]:not([data-theme="light"]) {
+        --bg: #0d0b14;
+        --panel: #15121f;
+        --panel-alt: #1a1626;
+        --text: #f3f0fa;
+        --muted: #a39cb8;
+        --line: #2c2640;
+        --primary: #a184ff;
+        --primary-dark: #8666f7;
+        --accent: #ff7a92;
+        --danger: #ff776d;
+        --success: #58d68d;
+        --warning: #e8bd56;
+        --shadow: none;
+        --topbar: #0b0912;
+        --sidebar: #120e1e;
+        --input-bg: #0d0b14;
+        --chip-bg: #1a1626;
+        --secondary-bg: #251c40;
+        --code-bg: #07060b;
+        --code-text: #f3f0fa;
+        --notice-bg: #2a1820;
+        --notice-line: #5c2f3d;
+    }
+}
+
+:root[data-site="nightfall"][data-theme="dark"] {
+    --bg: #0d0b14;
+    --panel: #15121f;
+    --panel-alt: #1a1626;
+    --text: #f3f0fa;
+    --muted: #a39cb8;
+    --line: #2c2640;
+    --primary: #a184ff;
+    --primary-dark: #8666f7;
+    --accent: #ff7a92;
+    --danger: #ff776d;
+    --success: #58d68d;
+    --warning: #e8bd56;
+    --shadow: none;
+    --topbar: #0b0912;
+    --sidebar: #120e1e;
+    --input-bg: #0d0b14;
+    --chip-bg: #1a1626;
+    --secondary-bg: #251c40;
+    --code-bg: #07060b;
+    --code-text: #f3f0fa;
+    --notice-bg: #2a1820;
+    --notice-line: #5c2f3d;
+}
+
 * {
     box-sizing: border-box;
 }

@@ -5,8 +5,8 @@
 {% block content %}
 <section class="hero">
     <div>
-        <h1>自动发卡</h1>
-        <p>选择商品，完成支付后自动展示卡密。</p>
+        <h1>{{ words.title }}</h1>
+        <p>{{ words.tagline }}</p>
     </div>
     <a class="button secondary" href="{{ url_for('order_query') }}">查询订单</a>
 </section>

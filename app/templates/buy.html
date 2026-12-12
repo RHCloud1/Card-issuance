@@ -47,10 +47,10 @@
         </label>
 
         <label>
-            {{ "查询密码" if product.delivery_type == "telegram" else "取卡密码" }}
+            {{ words.password }}
             <input type="password" name="query_password" autocomplete="new-password" minlength="6" maxlength="20" placeholder="6-20 位" required>
             {% if product.delivery_type == "telegram" %}
-            <small>请牢记：换设备或稍后再查看入群链接时，需要邮箱加这个密码（在「订单查询」里填“取卡密码”一栏）。</small>
+            <small>请牢记：换设备或稍后再查看入群链接时，需要邮箱加这个密码（在「订单查询」里填“{{ words.password }}”一栏）。</small>
             {% else %}
             <small>请牢记取卡密码：在其他设备或稍后查询卡密时，需要邮箱加取卡密码。</small>
             {% endif %}
