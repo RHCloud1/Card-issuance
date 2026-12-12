@@ -69,6 +69,9 @@ COLUMN_MIGRATIONS = [
     ("orders", "client_ip", "TEXT NOT NULL DEFAULT ''"),
     ("admin_users", "session_version", "INTEGER NOT NULL DEFAULT 1"),
     ("orders", "gateway_request_id", "INTEGER"),
+    ("products", "delivery_type", "TEXT NOT NULL DEFAULT 'cards'"),
+    ("products", "tg_chat_id", "TEXT NOT NULL DEFAULT ''"),
+    ("orders", "delivery_type", "TEXT NOT NULL DEFAULT 'cards'"),
 ]
 
 

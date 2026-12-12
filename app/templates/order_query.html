@@ -35,7 +35,9 @@
                         <span class="status {{ order.status }}">{{ order.status }}</span>
                     </div>
                     {% if order.status == "fulfilled" %}
-                        {% if reveal_cards.get(order.id) %}
+                        {% if reveal_cards.get(order.id) and order.delivery_type == "telegram" %}
+                            {% include "_invite.html" %}
+                        {% elif reveal_cards.get(order.id) %}
                             <pre class="card-output">{{ order.delivered_content }}</pre>
                         {% else %}
                             <div class="notice">请填写正确的取卡密码后查看卡密。</div>

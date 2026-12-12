@@ -31,7 +31,7 @@
             </tr>
         </thead>
         <tbody>
-            {% set status_labels = {"unmatched": "未匹配", "matched": "已发卡", "late": "已记录（未发卡）", "ignored": "已忽略"} %}
+            {% set status_labels = {"unmatched": "未匹配", "matched": "已发卡", "late": "已记录（未发卡）", "ignored": "已忽略（金额尾数属于共用地址的另一家店）"} %}
             {% for t in transfers %}
                 <tr>
                     <td>{{ t.block_time }}</td>
@@ -43,7 +43,7 @@
                         {% if t.order_no %}
                             <a href="{{ url_for('checkout', order_no=t.order_no) }}">{{ t.order_no }}</a>
                         {% endif %}
-                        {% if t.status in ("unmatched", "late") %}
+                        {% if t.status in ("unmatched", "late", "ignored") %}
                             <form class="inline-assign" method="post" action="{{ url_for('admin_crypto_assign', transfer_id=t.id) }}">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 <input type="text" name="order_no" placeholder="订单号" value="{{ t.order_no or '' }}" required>

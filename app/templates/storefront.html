@@ -56,7 +56,9 @@
                     </div>
                     <div class="product-meta">
                         <strong>{{ product.price_cents|money(product.currency) }}</strong>
-                        {% if show_stock %}
+                        {% if product.delivery_type == "telegram" %}
+                            <span>付款后自动发入群链接</span>
+                        {% elif show_stock %}
                             <span>库存 {{ product.stock or 0 }}</span>
                         {% elif (product.stock or 0) < 1 %}
                             <span>已售罄</span>

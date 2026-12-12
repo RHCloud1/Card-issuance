@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS products (
     status TEXT NOT NULL DEFAULT 'active',
     sort_order INTEGER NOT NULL DEFAULT 100,
     buy_limit INTEGER NOT NULL DEFAULT 1,
+    -- 发货方式：cards = 发卡密；telegram = 付款后生成一次性群邀请链接（见 app/telegram.py）
+    delivery_type TEXT NOT NULL DEFAULT 'cards',
+    tg_chat_id TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     CHECK (price_cents >= 0),
@@ -77,6 +80,7 @@ CREATE TABLE IF NOT EXISTS orders (
     paid_at TEXT,
     completed_at TEXT,
     gateway_request_id INTEGER,
+    delivery_type TEXT NOT NULL DEFAULT 'cards',
     CHECK (quantity >= 1),
     CHECK (amount_cents >= 0),
     CHECK (status IN ('pending', 'fulfilled', 'expired', 'abnormal'))

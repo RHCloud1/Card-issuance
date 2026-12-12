@@ -36,6 +36,20 @@
             <small>选 USD 或 USDT 时，买家用 USDT 付款按 1:1 收取；选人民币时按 USDT 通道配置的汇率换算。</small>
         </label>
         <label>
+            发货方式
+            <select name="delivery_type" id="deliveryType">
+                {% for code, label in delivery_types.items() %}
+                    <option value="{{ code }}" {% if (product.delivery_type if product else 'cards') == code %}selected{% endif %}>{{ label }}</option>
+                {% endfor %}
+            </select>
+            <small>Telegram 入群：付款后机器人自动生成一条只能用一次的群邀请链接发给买家，进群后永久有效；不用导入卡密，每单限 1 份。机器人 token 在「Telegram」页面设置。</small>
+        </label>
+        <label id="tgChatField">
+            Telegram 群组 ID
+            <input type="text" name="tg_chat_id" value="{{ product.tg_chat_id if product else '' }}" placeholder="-1001234567890 或 @公开群用户名">
+            <small>先把机器人拉进群并设为管理员（打开「邀请用户」权限），再到「Telegram」页面查找群 ID。</small>
+        </label>
+        <label>
             单次限购
             <input type="number" name="buy_limit" value="{{ product.buy_limit if product else 1 }}" min="1">
         </label>
@@ -58,4 +72,13 @@
         <button class="button" type="submit">保存</button>
     </form>
 </section>
+<script>
+    (function () {
+        var select = document.getElementById("deliveryType");
+        var field = document.getElementById("tgChatField");
+        function sync() { field.style.display = select.value === "telegram" ? "" : "none"; }
+        select.addEventListener("change", sync);
+        sync();
+    })();
+</script>
 {% endblock %}

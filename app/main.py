@@ -27,6 +27,7 @@ from flask import (
 from . import crypto
 from .db import close_db, fetch_all, fetch_one, get_db, init_db, is_database_busy, utcnow
 from . import gateway
+from . import telegram
 from .formatting import CURRENCIES, cents_to_yuan, format_money, normalize_currency, yuan_to_cents
 from .security import (
     authorize_order,
@@ -69,6 +70,9 @@ def create_app() -> Flask:
         in {"1", "true", "yes", "on"},
         # 前台是否显示库存数量；关掉后只在售罄时显示“已售罄”。
         SHOW_STOCK=os.getenv("SHOW_STOCK", "1").strip().lower() in {"1", "true", "yes", "on"},
+        # 两家店共用同一个 USDT 收款地址时，各用一半的唯一金额（even / odd，按 0.01 USDT 的个数分奇偶），
+        # 互不认领对方的入账。只有一家店时保持 any。
+        CRYPTO_AMOUNT_PARITY=crypto.normalize_parity(os.getenv("CRYPTO_AMOUNT_PARITY", "any")),
         # 易支付网关（给 Xboard 等面板用）：EPAY_PID / EPAY_KEY 都设置了才开启，见 app/gateway.py。
         **gateway.load_config(os.environ),
         # 防止匿名访客用未付款订单占光库存：同一邮箱 / 同一 IP 同时待付款的订单数，
@@ -186,7 +190,9 @@ def create_app() -> Flask:
         products = fetch_all(
             f"""
             SELECT p.*, c.name AS category_name,
-                   COALESCE(SUM(CASE WHEN cards.status = 'available' THEN 1 ELSE 0 END), 0) AS stock
+                   CASE WHEN p.delivery_type = 'telegram' THEN 1
+                        ELSE COALESCE(SUM(CASE WHEN cards.status = 'available' THEN 1 ELSE 0 END), 0)
+                   END AS stock
             FROM products p
             LEFT JOIN categories c ON c.id = p.category_id
             LEFT JOIN cards ON cards.product_id = p.id
@@ -296,6 +302,7 @@ def create_app() -> Flask:
             crypto_payment=crypto_payment,
             gateway_req=gateway.request_for_order(order),
             reveal_cards=can_reveal_order(order),
+            invite_pending=order["delivery_type"] == "telegram" and not order["delivered_content"],
             mock_payment_available=bool(
                 app.config["ENABLE_MOCK_PAYMENTS"]
                 and provider
@@ -337,7 +344,12 @@ def create_app() -> Flask:
         order = get_order_or_404(order_no)
         if order["status"] == "pending" and order["crypto_amount"]:
             crypto.request_background_scan(app, order["payment_provider"], min_interval=5)
-        return jsonify({"status": order["status"]})
+        result = {"status": order["status"]}
+        if order["delivery_type"] == "telegram":
+            result["invite_pending"] = order["status"] == "fulfilled" and not order["delivered_content"]
+            if result["invite_pending"]:
+                telegram.deliver_soon(app)
+        return jsonify(result)
 
     @app.post("/payments/<provider_code>/notify")
     def payment_notify_placeholder(provider_code: str):
@@ -597,13 +609,20 @@ def create_app() -> Flask:
     @login_required
     def admin_product_new():
         if request.method == "POST":
-            product_id = save_product()
+            try:
+                product_id = save_product()
+            except ValueError as exc:
+                flash(str(exc), "error")
+                return redirect(url_for("admin_product_new"))
             flash("商品已创建。", "success")
+            if get_product_or_404(product_id)["delivery_type"] == "telegram":
+                return redirect(url_for("admin_telegram"))
             return redirect(url_for("admin_product_cards", product_id=product_id))
         return render_template(
             "admin/product_form.html",
             product=None,
             categories=category_options(),
+            delivery_types=telegram.DELIVERY_TYPES,
         )
 
     @app.route(f"{admin_path}/products/<int:product_id>/edit", methods=["GET", "POST"])
@@ -611,13 +630,18 @@ def create_app() -> Flask:
     def admin_product_edit(product_id: int):
         product = get_product_or_404(product_id)
         if request.method == "POST":
-            save_product(product_id)
+            try:
+                save_product(product_id)
+            except ValueError as exc:
+                flash(str(exc), "error")
+                return redirect(url_for("admin_product_edit", product_id=product_id))
             flash("商品已更新。", "success")
             return redirect(url_for("admin_products"))
         return render_template(
             "admin/product_form.html",
             product=product,
             categories=category_options(),
+            delivery_types=telegram.DELIVERY_TYPES,
         )
 
     @app.route(f"{admin_path}/products/<int:product_id>/cards", methods=["GET", "POST"])
@@ -663,6 +687,62 @@ def create_app() -> Flask:
     def admin_orders():
         orders = fetch_all("SELECT * FROM orders ORDER BY id DESC LIMIT 200")
         return render_template("admin/orders.html", orders=orders)
+
+    @app.route(f"{admin_path}/telegram", methods=["GET", "POST"])
+    @login_required
+    def admin_telegram():
+        if request.method == "POST":
+            action = request.form.get("action")
+            if action == "save_token":
+                token = request.form.get("token", "").strip()
+                if not telegram.is_valid_token(token):
+                    flash("token 格式不对，应该像 123456789:AAH…（从 @BotFather 复制）。", "error")
+                else:
+                    try:
+                        me = telegram.get_me(token=token)
+                    except telegram.TelegramError as exc:
+                        flash(f"token 验证失败：{exc}", "error")
+                    else:
+                        telegram.set_token(token)
+                        flash(f"已保存，机器人 @{me.get('username')}。", "success")
+            elif action == "clear_token":
+                telegram.clear_token()
+                flash("已删除机器人 token，入群商品暂时不能购买。", "success")
+            return redirect(url_for("admin_telegram"))
+        bot, bot_error, chats, chats_error = None, "", [], ""
+        if telegram.get_token():
+            try:
+                bot = telegram.get_me()
+                chats = telegram.recent_chats()
+            except telegram.TelegramError as exc:
+                if bot:
+                    chats_error = str(exc)
+                else:
+                    bot_error = str(exc)
+        products = fetch_all(
+            "SELECT * FROM products WHERE delivery_type = 'telegram' ORDER BY sort_order ASC, id DESC"
+        )
+        checks = {}
+        if bot:
+            for product in products:
+                if product["tg_chat_id"]:
+                    checks[product["id"]] = telegram.check_chat(product["tg_chat_id"])
+        pending = telegram.pending_orders()
+        return render_template(
+            "admin/telegram.html", bot=bot, bot_error=bot_error, has_token=bool(telegram.get_token()),
+            chats=chats, chats_error=chats_error, products=products, checks=checks, pending=pending,
+        )
+
+    @app.post(f"{admin_path}/orders/<order_no>/telegram-retry")
+    @login_required
+    def admin_telegram_retry(order_no: str):
+        get_order_or_404(order_no)
+        if telegram.deliver_pending(order_no, force=True):
+            flash(f"订单 {order_no} 的入群链接已生成。", "success")
+        else:
+            order = get_order_or_404(order_no)
+            flash(f"订单 {order_no} 仍未生成链接：{order['error_message'] or '订单不是待发链接状态'}", "error")
+        return redirect(request.referrer or url_for("admin_orders"))
 
     @app.route(f"{admin_path}/tickets")
     @login_required
@@ -1192,6 +1272,9 @@ def check_order_password(order, password: str) -> bool:
 
 
 def available_stock(product_id: int) -> int:
+    product = fetch_one("SELECT delivery_type FROM products WHERE id = ?", (product_id,))
+    if product and product["delivery_type"] == "telegram":
+        return 1  # 入群链接随买随生成，不限库存
     row = fetch_one(
         "SELECT COUNT(*) AS n FROM cards WHERE product_id = ? AND status = 'available'",
         (product_id,),
@@ -1338,7 +1421,16 @@ def create_order(
         # 在写锁内检查，防止并发下单绕过限制。
         enforce_order_limits(db, contact, client_ip, quantity)
 
-        cards = db.execute(
+        is_telegram = product["delivery_type"] == "telegram"
+        if is_telegram:
+            # 一个订单一条只能用一次的邀请链接
+            if quantity != 1:
+                raise ValueError("入群商品每单只能买 1 份。")
+            if not product["tg_chat_id"] or not db.execute(
+                "SELECT 1 FROM app_state WHERE key = ? AND value != ''", (telegram.TOKEN_KEY,)
+            ).fetchone():
+                raise ValueError("该商品暂时无法购买，请稍后再试或联系客服。")
+        cards = [] if is_telegram else db.execute(
             """
             SELECT id, content
             FROM cards
@@ -1348,7 +1440,7 @@ def create_order(
             """,
             (product_id, quantity),
         ).fetchall()
-        if len(cards) != quantity:
+        if not is_telegram and len(cards) != quantity:
             raise ValueError("库存不足，请选择其他商品或稍后再试。")
 
         order_no = secrets.token_hex(8).upper()
@@ -1372,8 +1464,8 @@ def create_order(
             INSERT INTO orders
                 (order_no, product_id, product_name, quantity, contact, email,
                  query_password_hash, amount_cents, currency, status, payment_provider,
-                 crypto_amount, crypto_address, client_ip, expires_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+                 crypto_amount, crypto_address, client_ip, expires_at, created_at, delivery_type)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 order_no,
@@ -1391,19 +1483,21 @@ def create_order(
                 client_ip,
                 expires_at,
                 now,
+                product["delivery_type"],
             ),
         )
         order_id = cursor.lastrowid
         card_ids = [row["id"] for row in cards]
-        placeholders = ",".join("?" for _ in card_ids)
-        db.execute(
-            f"""
-            UPDATE cards
-            SET status = 'reserved', order_id = ?, reserved_until = ?, updated_at = ?
-            WHERE id IN ({placeholders})
-            """,
-            [order_id, expires_at, now, *card_ids],
-        )
+        if card_ids:
+            placeholders = ",".join("?" for _ in card_ids)
+            db.execute(
+                f"""
+                UPDATE cards
+                SET status = 'reserved', order_id = ?, reserved_until = ?, updated_at = ?
+                WHERE id IN ({placeholders})
+                """,
+                [order_id, expires_at, now, *card_ids],
+            )
         db.execute("COMMIT")
         return order_no
     except Exception:
@@ -1532,6 +1626,18 @@ def fulfill_order(
             if notify:
                 gateway.notify_soon(current_app._get_current_object())
             return get_order_or_404(order_no)
+        if order["delivery_type"] == "telegram":
+            # 入群订单：先记为已付款，邀请链接在事务外生成（要访问 Telegram）。
+            db.execute(
+                """UPDATE orders
+                   SET status = 'fulfilled', payment_trade_no = ?, error_message = '',
+                       delivered_content = '', paid_at = ?
+                   WHERE id = ?""",
+                (trade_no, now, order["id"]),
+            )
+            settle(True)
+            telegram.deliver_soon(current_app._get_current_object())
+            return get_order_or_404(order_no)
 
         cards = db.execute(
             """
@@ -1597,6 +1703,8 @@ def mark_order_abnormal(order, reason: str, trade_no: str, now: str) -> None:
 
 def reserve_cards_again(order, now: str) -> bool:
     """为已释放预占的订单重新预占库存（调用方持有写锁）。"""
+    if order["delivery_type"] == "telegram":
+        return True  # 入群订单不占卡密
     db = get_db()
     held = db.execute(
         "SELECT COUNT(*) AS n FROM cards WHERE order_id = ? AND status = 'reserved'",
@@ -1634,8 +1742,18 @@ def save_product(product_id: int | None = None) -> int:
     status = request.form.get("status", "active")
     sort_order = int(request.form.get("sort_order", "100"))
     buy_limit = int(request.form.get("buy_limit", "1"))
+    delivery_type = request.form.get("delivery_type", "cards")
+    if delivery_type not in telegram.DELIVERY_TYPES:
+        delivery_type = "cards"
+    tg_chat_id = request.form.get("tg_chat_id", "").strip()
     if not name:
         raise ValueError("商品名称不能为空。")
+    if delivery_type == "telegram":
+        if not telegram.is_valid_chat_id(tg_chat_id):
+            raise ValueError("请填写群组 ID（像 -1001234567890）或公开群的 @用户名。")
+        buy_limit = 1
+    else:
+        tg_chat_id = ""
     if status not in {"active", "inactive"}:
         status = "inactive"
     if buy_limit < 1:
@@ -1648,7 +1766,8 @@ def save_product(product_id: int | None = None) -> int:
             """
             UPDATE products
             SET category_id = ?, name = ?, description = ?, price_cents = ?, currency = ?,
-                status = ?, sort_order = ?, buy_limit = ?, updated_at = ?
+                status = ?, sort_order = ?, buy_limit = ?, delivery_type = ?, tg_chat_id = ?,
+                updated_at = ?
             WHERE id = ?
             """,
             (
@@ -1660,6 +1779,8 @@ def save_product(product_id: int | None = None) -> int:
                 status,
                 sort_order,
                 buy_limit,
+                delivery_type,
+                tg_chat_id,
                 now,
                 product_id,
             ),
@@ -1670,8 +1791,8 @@ def save_product(product_id: int | None = None) -> int:
         """
         INSERT INTO products
             (category_id, name, description, price_cents, currency, status, sort_order,
-             buy_limit, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             buy_limit, delivery_type, tg_chat_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             category_id,
@@ -1682,6 +1803,8 @@ def save_product(product_id: int | None = None) -> int:
             status,
             sort_order,
             buy_limit,
+            delivery_type,
+            tg_chat_id,
             now,
             now,
         ),

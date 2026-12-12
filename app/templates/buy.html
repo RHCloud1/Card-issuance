@@ -11,7 +11,9 @@
         <span>单价</span>
         <strong>{{ product.price_cents|money(product.currency) }}</strong>
     </div>
-    {% if show_stock %}
+    {% if product.delivery_type == "telegram" %}
+    <div class="notice">付款到账后自动生成你的专属入群链接（只能用一次，请用自己的 Telegram 账号打开），进群后永久有效。</div>
+    {% elif show_stock %}
     <div class="summary-line">
         <span>库存</span>
         <strong>{{ stock }}</strong>
@@ -28,11 +30,15 @@
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="product_id" value="{{ product.id }}">
 
+        {% if product.delivery_type == "telegram" %}
+        <input type="hidden" name="quantity" value="1">
+        {% else %}
         <label>
             购买数量
             <input type="number" name="quantity" min="1" max="{{ product.buy_limit }}" value="1" required>
             <small>单次最多 {{ product.buy_limit }} 件</small>
         </label>
+        {% endif %}
 
         <label>
             联系邮箱
@@ -41,9 +47,13 @@
         </label>
 
         <label>
-            取卡密码
+            {{ "查询密码" if product.delivery_type == "telegram" else "取卡密码" }}
             <input type="password" name="query_password" autocomplete="new-password" minlength="6" maxlength="20" placeholder="6-20 位" required>
+            {% if product.delivery_type == "telegram" %}
+            <small>请牢记：换设备或稍后再查看入群链接时，需要邮箱加这个密码（在「订单查询」里填“取卡密码”一栏）。</small>
+            {% else %}
             <small>请牢记取卡密码：在其他设备或稍后查询卡密时，需要邮箱加取卡密码。</small>
+            {% endif %}
         </label>
 
         <label>

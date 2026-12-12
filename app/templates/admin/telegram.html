@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+
+{% block title %}Telegram - {{ app_name }}{% endblock %}
+
+{% block content %}
+<section class="section">
+    <div class="section-head">
+        <h1>Telegram 入群</h1>
+    </div>
+    <div class="notice">
+        商品的发货方式选「Telegram 入群」后，买家付款到账，机器人会自动生成一条只能用一次的群邀请链接发给买家，进群后永久有效。
+        准备步骤：① 在 @BotFather 创建机器人，把 token 填在下面；② 把机器人拉进群并设为管理员，打开「邀请用户」权限；
+        ③ 在群里随便发一条消息，刷新本页，在「机器人所在的群」里复制群 ID；④ 新增商品，发货方式选「Telegram 入群」，填上群 ID。
+    </div>
+
+    <h2>机器人</h2>
+    {% if bot %}
+        <p>已连接：<strong>@{{ bot.username }}</strong>（{{ bot.first_name }}）</p>
+    {% elif has_token %}
+        <div class="notice error">已保存 token，但连接失败：{{ bot_error }}</div>
+    {% else %}
+        <div class="notice error">还没有设置机器人 token，入群商品暂时不能购买。</div>
+    {% endif %}
+    <form class="form" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="action" value="save_token">
+        <label>
+            {{ "更换 token" if has_token else "机器人 token" }}
+            <input type="password" name="token" autocomplete="off" placeholder="123456789:AAH…" required>
+            <small>保存前会先连 Telegram 验证一次。token 只存在本站数据库里，页面上不会再显示。</small>
+        </label>
+        <button class="button" type="submit">保存</button>
+    </form>
+    {% if has_token %}
+        <form method="post" onsubmit="return confirm('删除后入群商品将暂时不能购买，确定吗？');">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="action" value="clear_token">
+            <button class="link-button" type="submit">删除 token</button>
+        </form>
+    {% endif %}
+
+    {% if bot %}
+        <h2>机器人所在的群</h2>
+        {% if chats_error %}
+            <div class="notice error">读取失败：{{ chats_error }}</div>
+        {% elif chats %}
+            <table>
+                <thead><tr><th>群名</th><th>类型</th><th>群 ID</th></tr></thead>
+                <tbody>
+                    {% for chat in chats %}
+                        <tr><td>{{ chat.title }}</td><td>{{ chat.type }}</td><td><code>{{ chat.id }}</code></td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        {% else %}
+            <p class="muted">最近 24 小时没有收到群消息。把机器人拉进群后，在群里发一条消息再刷新本页。</p>
+        {% endif %}
+    {% endif %}
+
+    <h2>入群商品</h2>
+    <table>
+        <thead><tr><th>商品</th><th>价格</th><th>群 ID</th><th>检查</th><th></th></tr></thead>
+        <tbody>
+            {% for product in products %}
+                {% set check = checks.get(product.id) %}
+                <tr>
+                    <td>{{ product.name }}{% if product.status != "active" %} <small class="muted">（下架）</small>{% endif %}</td>
+                    <td>{{ product.price_cents|money(product.currency) }}</td>
+                    <td><code>{{ product.tg_chat_id }}</code></td>
+                    <td>
+                        {% if not bot %}
+                            <span class="muted">机器人未连接</span>
+                        {% elif check and check.ok %}
+                            正常：{{ check.title }}
+                        {% elif check %}
+                            <span class="error-text">{{ check.problem }}</span>
+                        {% endif %}
+                    </td>
+                    <td><a href="{{ url_for('admin_product_edit', product_id=product.id) }}">编辑</a></td>
+                </tr>
+            {% else %}
+                <tr><td colspan="5">还没有入群商品。到「商品管理 → 新增商品」，发货方式选「Telegram 入群」。</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+
+    {% if pending %}
+        <h2>待生成链接的订单</h2>
+        <table>
+            <thead><tr><th>订单号</th><th>商品</th><th>付款时间</th><th>最近错误</th><th></th></tr></thead>
+            <tbody>
+                {% for order in pending %}
+                    <tr>
+                        <td>{{ order.order_no }}</td>
+                        <td>{{ order.product_name }}</td>
+                        <td>{{ order.paid_at }}</td>
+                        <td>{{ order.error_message or "-" }}</td>
+                        <td>
+                            <form method="post" action="{{ url_for('admin_telegram_retry', order_no=order.order_no) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="link-button" type="submit">重新生成</button>
+                            </form>
+                        </td>
+                    </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    {% endif %}
+</section>
+{% endblock %}

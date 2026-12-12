@@ -1,0 +1,14 @@
+{# Telegram 入群订单的发货内容：order.delivered_content 是一次性邀请链接，为空表示还在生成。 #}
+{% if order.delivered_content %}
+    <h2>入群链接</h2>
+    <a class="button" href="{{ order.delivered_content }}" target="_blank" rel="noopener noreferrer">打开 Telegram 加入群组</a>
+    <pre class="card-output">{{ order.delivered_content }}</pre>
+    <ul class="crypto-tips">
+        <li>链接<strong>只能使用一次</strong>，请用你自己的 Telegram 账号打开，不要转发给别人；别人用过后你就进不去了。</li>
+        <li>进群后就是正式成员，永久有效。打不开时先确认 Telegram 能正常连接，再点上面的按钮。</li>
+        <li>链接被别人抢先用了或者有其他问题，请提交售后工单并附上订单号。</li>
+    </ul>
+{% else %}
+    <div class="notice" id="invitePending">付款成功，正在生成你的专属入群链接，一般几秒钟，页面会自动刷新…</div>
+    {% if order.error_message %}<p class="muted">{{ order.error_message }}</p>{% endif %}
+{% endif %}

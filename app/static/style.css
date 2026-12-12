@@ -702,3 +702,7 @@ code {
     background: var(--input-bg);
     color: var(--text);
 }
+
+.error-text {
+    color: var(--danger);
+}

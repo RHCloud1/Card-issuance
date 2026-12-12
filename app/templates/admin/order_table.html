@@ -24,11 +24,20 @@
                 </td>
                 <td>
                     {{ order.status }}
+                    {% if order.delivery_type == "telegram" and order.status == "fulfilled" %}
+                        <br><small class="muted">{{ "已发入群链接" if order.delivered_content else "待生成入群链接" }}</small>
+                    {% endif %}
                     {% if order.error_message %}<br><small class="muted">{{ order.error_message }}</small>{% endif %}
                 </td>
                 <td>{{ order.created_at }}</td>
                 {% if show_order_actions %}
                     <td>
+                        {% if order.delivery_type == "telegram" and order.status == "fulfilled" and not order.delivered_content %}
+                            <form method="post" action="{{ url_for('admin_telegram_retry', order_no=order.order_no) }}">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="link-button" type="submit">重新生成入群链接</button>
+                            </form>
+                        {% endif %}
                         {% if order.status in ("pending", "expired", "abnormal") and order.payment_provider != "mock" %}
                             <form class="inline-assign" method="post" action="{{ url_for('admin_order_confirm_paid', order_no=order.order_no) }}">
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

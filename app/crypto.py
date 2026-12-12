@@ -118,6 +118,31 @@ def is_crypto_provider(provider) -> bool:
     return bool(provider) and provider["provider_type"] in CRYPTO_TYPES
 
 
+PARITIES = ("any", "even", "odd")
+CENT_UNITS = UNIT // 100  # 0.01 USDT
+
+
+def normalize_parity(value: str | None) -> str:
+    value = (value or "any").strip().lower()
+    return value if value in PARITIES else "any"
+
+
+def amount_parity_ok(units: int, parity: str) -> bool:
+    """金额是否属于本店：按 0.01 USDT 的个数分奇偶。带更小零头的金额两家店都不会生成，算不属于。"""
+    if parity == "any":
+        return True
+    if units % CENT_UNITS:
+        return False
+    return (units // CENT_UNITS) % 2 == (0 if parity == "even" else 1)
+
+
+def current_parity() -> str:
+    try:
+        return current_app.config.get("CRYPTO_AMOUNT_PARITY", "any")
+    except RuntimeError:  # 没有应用上下文（单独调用工具函数时）
+        return "any"
+
+
 def default_config(provider_type: str = PROVIDER_TYPE) -> dict:
     return dict(BSC_DEFAULT_CONFIG if provider_type == BSC_PROVIDER_TYPE else DEFAULT_CONFIG)
 
@@ -274,10 +299,18 @@ def allocate_amount(
             (provider_code, cfg.address, paid_since, unpaid_since),
         )
     }
-    for slot in range(cfg.max_slots):
-        candidate = base_units + slot * cfg.step_units
-        if candidate not in used:
-            return candidate
+    parity = current_parity()
+    tried = 0
+    candidate = base_units
+    # 和另一家店共用收款地址时只用自己那一半金额（见 CRYPTO_AMOUNT_PARITY），max_slots 只数可用的金额。
+    while tried < cfg.max_slots:
+        if amount_parity_ok(candidate, parity):
+            tried += 1
+            if candidate not in used:
+                return candidate
+        elif cfg.step_units % CENT_UNITS:
+            raise ValueError("amount_step 不是 0.01 的整数倍时不能按奇偶分金额。")
+        candidate += cfg.step_units
     raise ValueError("当前待支付订单过多，请稍后再试。")
 
 
@@ -475,6 +508,13 @@ def record_and_apply(provider_code: str, transfer: Transfer) -> str:
     )
     if row["status"] != "unmatched":
         return row["status"]
+    if not amount_parity_ok(transfer.units, current_parity()):
+        # 尾数奇偶不是本店的：是共用收款地址的另一家店的收款，不认领。
+        db.execute(
+            "UPDATE crypto_transfers SET status = 'ignored', updated_at = ? WHERE id = ? AND status = 'unmatched'",
+            (now, row["id"]),
+        )
+        return "ignored"
     order = _find_order_for_transfer(provider_code, transfer)
     if not order:
         return "unmatched"
@@ -648,9 +688,10 @@ def start_background_watcher(app, interval: float) -> None:
             try:
                 with app.app_context():
                     scan_all(min_interval=interval * 0.8)
-                    from . import gateway  # 避免循环导入
+                    from . import gateway, telegram  # 避免循环导入
 
                     gateway.process_notifications()
+                    telegram.deliver_pending()
             except Exception:
                 app.logger.exception("USDT watcher iteration failed")
 
