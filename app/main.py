@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -129,6 +130,7 @@ def create_app() -> Flask:
             "words": sites.words(),
             "site_label": sites.site_label,
             "public_url": sites.public_url,
+            "asset_url": asset_url,
         }
 
     @app.before_request
@@ -1109,7 +1111,8 @@ def create_app() -> Flask:
 
     @app.get("/favicon.ico")
     def favicon():
-        return send_from_directory(app.static_folder, sites.icon_path("favicon.ico"), max_age=86400)
+        # 每个站点的 favicon.ico 不同，网址又固定，缓存时间别太长
+        return send_from_directory(app.static_folder, sites.icon_path("favicon.ico"), max_age=3600)
 
     gateway.register(app)
     crypto.start_background_watcher(app, app.config["CRYPTO_WATCH_INTERVAL"])
@@ -1373,6 +1376,22 @@ def available_stock(product_id: int) -> int:
 
 def normalize_contact(value: str) -> str:
     return value.strip().lower()
+
+
+_asset_versions: dict[str, str] = {}
+
+
+def asset_url(filename: str) -> str:
+    """静态文件网址带上内容摘要（?v=…）：文件一变网址就变，浏览器和 Cloudflare 不会继续用缓存里的旧版。"""
+    version = _asset_versions.get(filename)
+    if version is None:
+        try:
+            data = (Path(current_app.static_folder) / filename).read_bytes()
+            version = hashlib.sha256(data).hexdigest()[:10]
+        except OSError:
+            version = ""
+        _asset_versions[filename] = version
+    return url_for("static", filename=filename, v=version) if version else url_for("static", filename=filename)
 
 
 def normalize_admin_path(value: str) -> str:
