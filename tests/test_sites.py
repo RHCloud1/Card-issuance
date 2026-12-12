@@ -179,3 +179,30 @@ class GatewaySiteTests(CryptoTestBase):
         client = app.test_client()
         self.assertEqual(client.get("/submit.php?pid=1001", base_url=JOIN).status_code, 404)
         self.assertEqual(client.get("/submit.php?pid=1001", base_url=MAIN).status_code, 400)
+
+    def test_admin_links_point_to_order_site(self):
+        self.app.config["ADMIN_HOST"] = "admin.test"
+        self.app.config["APP_BASE_URL"] = "https://main.test"
+        with self.app.app_context():
+            now = utcnow()
+            db = get_db()
+            site = db.execute(
+                "INSERT INTO sites (name, domain, theme, kind, is_active, created_at, updated_at) VALUES ('入群站', 'join.test', '', 'cards', 1, ?, ?)",
+                (now, now),
+            ).lastrowid
+            db.execute("UPDATE products SET site_id = ? WHERE id = ?", (site, self.product))
+        client = self.app.test_client()
+        client.post("/orders", base_url="https://join.test", data={
+            "product_id": str(self.product), "quantity": "1", "contact": "buyer@example.com",
+            "query_password": "buyer-password", "payment_provider": "usdt_trc20",
+            "csrf_token": FormTokens(client.get(f"/buy/{self.product}", base_url="https://join.test").get_data(as_text=True)).token,
+        })
+        order_no = self.rows("SELECT order_no FROM orders")[0]["order_no"]
+        admin = self.app.test_client()
+        admin.post("/test-admin/login", base_url="https://admin.test", data={
+            "username": "operator@example.com", "password": "test-operator-password",
+            "csrf_token": FormTokens(admin.get("/test-admin/login", base_url="https://admin.test").get_data(as_text=True)).token,
+        })
+        page = admin.get("/test-admin/orders", base_url="https://admin.test").get_data(as_text=True)
+        self.assertIn(f"https://join.test/checkout/{order_no}", page)
+        self.assertIn('class="brand" href="/test-admin"', page)

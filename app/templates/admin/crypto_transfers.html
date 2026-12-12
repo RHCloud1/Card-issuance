@@ -41,7 +41,7 @@
                     <td>{{ status_labels.get(t.status, t.status) }}</td>
                     <td>
                         {% if t.order_no %}
-                            <a href="{{ url_for('checkout', order_no=t.order_no) }}">{{ t.order_no }}</a>
+                            <a href="{{ public_url(t.order_site_id, url_for('checkout', order_no=t.order_no)) }}" target="_blank" rel="noopener">{{ t.order_no }}</a>
                         {% endif %}
                         {% if t.status in ("unmatched", "late", "ignored") %}
                             <form class="inline-assign" method="post" action="{{ url_for('admin_crypto_assign', transfer_id=t.id) }}">

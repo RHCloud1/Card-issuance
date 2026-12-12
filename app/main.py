@@ -128,6 +128,7 @@ def create_app() -> Flask:
             "icon_path": sites.icon_path,
             "words": sites.words(),
             "site_label": sites.site_label,
+            "public_url": sites.public_url,
         }
 
     @app.before_request
@@ -941,7 +942,9 @@ def create_app() -> Flask:
     @login_required
     def admin_crypto_transfers():
         transfers = fetch_all(
-            "SELECT * FROM crypto_transfers ORDER BY block_time DESC, id DESC LIMIT 200"
+            """SELECT t.*, o.site_id AS order_site_id FROM crypto_transfers t
+               LEFT JOIN orders o ON o.order_no = t.order_no
+               ORDER BY t.block_time DESC, t.id DESC LIMIT 200"""
         )
         tx_urls = {
             p["code"]: crypto.network(p["provider_type"])["tx_url"]

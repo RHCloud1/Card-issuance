@@ -122,6 +122,15 @@ def icon_path(filename: str) -> str:
 # ---------------------------------------------------------------- 后台
 
 
+def public_url(site_id: int | None, path: str) -> str:
+    """后台里指向某个站点前台页面的链接（后台可能在单独的域名上，不能用相对路径）。"""
+    if site_id is not None:
+        row = fetch_one("SELECT domain FROM sites WHERE id = ?", (site_id,))
+        if row:
+            return f"https://{row['domain']}{path}"
+    return current_app.config["APP_BASE_URL"] + path
+
+
 def all_sites():
     return fetch_all("SELECT * FROM sites ORDER BY id ASC")
 

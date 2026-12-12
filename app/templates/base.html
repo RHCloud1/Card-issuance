@@ -20,7 +20,7 @@
 </head>
 <body>
     <header class="topbar">
-        <a class="brand" href="{{ url_for('storefront') }}">{{ app_name }}</a>
+        <a class="brand" href="{{ url_for('admin_dashboard') if is_admin_area else url_for('storefront') }}">{{ app_name }}</a>
         <nav class="nav">
             {% if not is_admin_area %}
                 <a href="{{ url_for('storefront') }}">商品</a>
