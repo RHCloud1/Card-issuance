@@ -45,6 +45,9 @@ DELIVER_LEASE_SECONDS = 60
 DELIVER_BATCH = 20
 # 一个商品最多几个群
 MAX_CHATS = 10
+# Telegram 限制一个账号短时间内连续加入的群数，群多的套餐发链接时提醒买家
+JOIN_LIMIT_HINT_FROM = 5
+JOIN_LIMIT_HINT = "群比较多时 Telegram 会限制加入速度，如果提示「尝试次数过多，稍后再试」，过几分钟再点剩下的按钮，没用过的链接不会失效。"
 # 收消息（长轮询）的租约：持有者每轮续期，超时没续期别的进程接手。
 POLL_LEASE_KEY = "telegram:poll"
 POLL_LEASE_SECONDS = 90
@@ -414,6 +417,8 @@ def send_invites(order, *, opener=None, rejoin=False) -> None:
     for index, invite in enumerate(invites, 1):
         lines.append(f"{index}. {invite['title'] or '入群链接'}：{invite['url']}")
     lines.append("每条链接只能用一次，请用当前这个 Telegram 账号点开，不要转发给别人。进群后永久有效。")
+    if len(invites) >= JOIN_LIMIT_HINT_FROM:
+        lines.append(JOIN_LIMIT_HINT)
     buttons = [{"text": f"加入 {invite['title']}" if invite["title"] else "加入群组", "url": invite["url"]}
                for invite in invites]
     if rejoin:

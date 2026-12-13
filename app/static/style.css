@@ -278,7 +278,34 @@ a:hover {
 }
 
 .page.with-admin-nav {
+    max-width: none;
     margin-left: 184px;
+}
+
+/* 后台表格：表头不换行，短的中文列（状态、排序）不被挤成一字一行 */
+.with-admin-nav th {
+    white-space: nowrap;
+}
+
+.with-admin-nav td {
+    min-width: 4em;
+}
+
+.with-admin-nav td.nowrap {
+    white-space: nowrap;
+}
+
+/* 表格里的操作列保持表格单元格，否则这一格的下边框和整行对不齐 */
+td.actions {
+    display: table-cell;
+    white-space: nowrap;
+}
+
+td.actions > a,
+td.actions > form,
+td.actions > .link-button {
+    display: inline-block;
+    margin-right: 10px;
 }
 
 .hero,

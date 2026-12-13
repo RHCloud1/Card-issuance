@@ -141,6 +141,7 @@ def create_app() -> Flask:
             "asset_url": asset_url,
             "tg_bot_username": telegram.bot_username,
             "parse_invites": telegram.parse_invites,
+            "tg_join_limit_hint": (telegram.JOIN_LIMIT_HINT_FROM, telegram.JOIN_LIMIT_HINT),
             "parse_tg_joins": telegram.parse_joins,
             "parse_tg_reissues": telegram.parse_reissues,
         }

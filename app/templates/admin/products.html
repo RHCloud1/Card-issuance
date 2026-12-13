@@ -27,20 +27,28 @@
                 <tr>
                     <td>{{ product.id }}</td>
                     <td>{{ product.name }}</td>
-                    <td>{{ site_label(product.site_id) }}</td>
-                    <td>{{ product.category_name or "-" }}</td>
-                    <td>{{ product.price_cents|money(product.currency) }}</td>
+                    <td class="nowrap">{{ site_label(product.site_id) }}</td>
+                    <td class="nowrap">{{ product.category_name or "-" }}</td>
+                    <td class="nowrap">{{ product.price_cents|money(product.currency) }}</td>
                     <td>{{ product.sort_order }}</td>
                     <td>
                         {% if product.delivery_type == "telegram" %}
-                            Telegram 入群<br><small class="muted">{{ product.tg_chat_id }}</small>
+                            {% set chats = product.tg_chat_id.split() %}
+                            {% if chats|length > 1 %}
+                                <details>
+                                    <summary>Telegram 入群 · {{ chats|length }} 个群</summary>
+                                    {% for chat in chats %}<small class="muted">{{ chat }}</small><br>{% endfor %}
+                                </details>
+                            {% else %}
+                                Telegram 入群<br><small class="muted">{{ product.tg_chat_id }}</small>
+                            {% endif %}
                         {% else %}
                             可售 {{ product.available_cards or 0 }} /
                             预占 {{ product.reserved_cards or 0 }} /
                             已售 {{ product.sold_cards or 0 }}
                         {% endif %}
                     </td>
-                    <td>{{ "上架" if product.status == "active" else "下架" }}</td>
+                    <td class="nowrap">{{ "上架" if product.status == "active" else "下架" }}</td>
                     <td class="actions">
                         <a href="{{ url_for('admin_product_edit', product_id=product.id) }}">编辑</a>
                         {% if product.delivery_type == "telegram" %}

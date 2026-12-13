@@ -276,6 +276,25 @@ class TelegramTests(CryptoTestBase):
         self.assertIn("加入 VIP 群", page)
         self.assertIn("加入 资源群", page)
         self.assertIn("https://t.me/+invite2", page)
+        self.assertNotIn("尝试次数过多", page)
+
+    def test_big_bundle_warns_about_join_limit(self):
+        chats = [f"-10055500000{i}" for i in range(telegram.JOIN_LIMIT_HINT_FROM)]
+        self.set_chats("\n".join(chats))
+        order_no = self.order_tg()
+        with self.app.app_context():
+            get_db().execute("UPDATE orders SET tg_user_id = '777' WHERE order_no = ?", (order_no,))
+        self.pay(order_no, "TXBIG")
+        fake = FakeTelegram()
+        with patch.dict(TITLES, {chat: f"频道{i}" for i, chat in enumerate(chats)}):
+            self.assertEqual(self.deliver(fake), 1)
+        (message,) = fake.sent()
+        self.assertIn("尝试次数过多", message["text"])
+        self.assertEqual(len(message["reply_markup"]["inline_keyboard"]), len(chats))
+        page = self.client.get(f"/checkout/{order_no}").get_data(as_text=True)
+        self.assertIn("尝试次数过多", page)
+        page = self.admin_client().get("/test-admin/products").get_data(as_text=True)
+        self.assertIn(f"Telegram 入群 · {len(chats)} 个群", page)
 
     def test_bundle_failure_revokes_and_retries_whole_order(self):
         self.set_chats(f"{CHAT}\n{CHAT2}")
