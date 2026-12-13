@@ -12,6 +12,8 @@
 - 在机器人里买：/start 列出入群套餐 → 选付款网络 → 机器人直接下单（订单绑定这个 Telegram 账号，
   不要邮箱和查询密码），发金额、地址和付款页按钮；到账后自动发入群按钮。「我的订单」可重发链接。
 - 进群记录：有人用订单链接进群时（chat_member 更新，链接名是「订单 <订单号>」），记在 orders.tg_joins。
+- 退群补发：买家在「我的订单」里点补发，确认是本人用订单链接进过群、现在已经退出（getChatMember = left），
+  才给这个群重新生成一条链接；每个群最多补发一次（orders.tg_reissues）。被移出（kicked）的不补发。
   收消息用 getUpdates 长轮询，后台线程跑，数据库租约保证只有一个进程在收。
 """
 
@@ -88,23 +90,38 @@ def new_claim() -> str:
 
 
 def parse_joins(content: str) -> list[dict]:
-    """orders.tg_joins → [{at, chat, user_id, name}]，一行一次进群。"""
+    """orders.tg_joins → [{at, chat, user_id, name, chat_id}]，一行一次进群（早期记录没有 chat_id）。"""
     joins = []
     for line in (content or "").splitlines():
         parts = line.split("\t")
-        if len(parts) == 4:
-            joins.append(dict(zip(("at", "chat", "user_id", "name"), parts)))
+        if len(parts) in (4, 5):
+            joins.append(dict(zip(("at", "chat", "user_id", "name", "chat_id"), parts + [""])))
     return joins
 
 
+def parse_reissues(content: str) -> list[dict]:
+    """orders.tg_reissues → [{chat_id, title, at}]，一行一次补发。"""
+    return [dict(zip(("chat_id", "title", "at"), line.split("\t")))
+            for line in (content or "").splitlines() if line.count("\t") == 2]
+
+
 def parse_invites(content: str) -> list[dict]:
-    """发货内容 → [{title, url}]；旧订单只有一行链接，没有群名。"""
+    """发货内容 → [{chat_id, title, url}]，一行一条「群 ID<TAB>群名<TAB>链接」。
+
+    早期订单是「群名<TAB>链接」或只有链接，没有群 ID（这些订单不能自动补发）。
+    """
     invites = []
     for line in (content or "").splitlines():
-        title, _, url = line.rpartition("\t")
-        if url.strip():
-            invites.append({"title": title.strip(), "url": url.strip()})
+        parts = [part.strip() for part in line.split("\t")]
+        if not parts[-1]:
+            continue
+        chat_id, title = (parts[0], parts[1]) if len(parts) >= 3 else ("", parts[0] if len(parts) == 2 else "")
+        invites.append({"chat_id": chat_id, "title": title, "url": parts[-1]})
     return invites
+
+
+def format_invites(invites: list[dict]) -> str:
+    return "\n".join(f"{invite['chat_id']}\t{invite['title']}\t{invite['url']}" for invite in invites)
 
 
 # ---------------------------------------------------------------- token
@@ -242,11 +259,11 @@ def create_invite(chat_id: str, name: str, *, opener=None) -> str:
 
 
 def create_invites(chat_ids: list[str], name: str, *, opener=None) -> str:
-    """每个群一条一次性链接，返回发货内容（一行一条「群名<TAB>链接」）。
+    """每个群一条一次性链接，返回发货内容（一行一条「群 ID<TAB>群名<TAB>链接」）。
 
     中途失败就把已经生成的撤销掉，下次重试整单重新生成。
     """
-    lines: list[str] = []
+    invites: list[dict] = []
     created: list[tuple[str, str]] = []
     try:
         for chat_id in chat_ids:
@@ -256,7 +273,7 @@ def create_invites(chat_ids: list[str], name: str, *, opener=None) -> str:
                 title = ""
             link = create_invite(chat_id, name, opener=opener)
             created.append((chat_id, link))
-            lines.append(f"{' '.join(title.split())}\t{link}")
+            invites.append({"chat_id": chat_id, "title": " ".join(title.split()), "url": link})
     except TelegramError:
         for chat_id, link in created:
             try:
@@ -264,7 +281,7 @@ def create_invites(chat_ids: list[str], name: str, *, opener=None) -> str:
             except TelegramError:
                 pass
         raise
-    return "\n".join(lines)
+    return format_invites(invites)
 
 
 # ---------------------------------------------------------------- 发货
@@ -383,7 +400,8 @@ def send_message(chat_id, text: str, buttons: list[dict] | None = None, *, opene
     call("sendMessage", params, opener=opener)
 
 
-def send_invites(order, *, opener=None) -> None:
+def send_invites(order, *, opener=None, rejoin=False) -> None:
+    """rejoin=True（「我的订单」里）：多一个「我退群了，重新获取链接」按钮。"""
     invites = parse_invites(order["delivered_content"])
     lines = [f"订单 {order['order_no']}（{order['product_name']}）的入群链接："]
     for index, invite in enumerate(invites, 1):
@@ -391,7 +409,73 @@ def send_invites(order, *, opener=None) -> None:
     lines.append("每条链接只能用一次，请用当前这个 Telegram 账号点开，不要转发给别人。进群后永久有效。")
     buttons = [{"text": f"加入 {invite['title']}" if invite["title"] else "加入群组", "url": invite["url"]}
                for invite in invites]
+    if rejoin:
+        lines.append("如果你退出了群，链接已经用过进不去了，点「我退群了，重新获取链接」，每个群可以补发一次。")
+        buttons.append({"text": "我退群了，重新获取链接", "callback_data": f"rejoin:{order['order_no']}"})
     send_message(order["tg_user_id"], "\n".join(lines), buttons, opener=opener)
+
+
+def rejoin(user: dict, chat_id, order_no: str, *, opener=None) -> None:
+    """退群补发：本人用订单链接进过这个群、现在已经退出，且这个群还没补发过，才重新生成一条链接。"""
+    user_id = str(user["id"])
+    order = fetch_one(
+        """SELECT * FROM orders WHERE order_no = ? AND tg_user_id = ? AND delivery_type = 'telegram'
+             AND status = 'fulfilled' AND delivered_content != ''""",
+        (order_no, user_id),
+    )
+    if not order:
+        send_message(chat_id, "没有找到你的这个订单。", opener=opener)
+        return
+    invites = parse_invites(order["delivered_content"])
+    joined = {join["chat_id"] for join in parse_joins(order["tg_joins"]) if join["user_id"] == user_id}
+    reissued = {item["chat_id"] for item in parse_reissues(order["tg_reissues"])}
+    notes, fresh, records = [], [], []
+    for invite in invites:
+        name = invite["title"] or invite["chat_id"] or "这个群"
+        if not invite["chat_id"]:
+            notes.append(f"{name}：早期订单不能自动补发，请提交售后工单。")
+            continue
+        if invite["chat_id"] in reissued:
+            notes.append(f"{name}：已经补发过一次，不能再补发，请提交售后工单。")
+            continue
+        if invite["chat_id"] not in joined:
+            notes.append(f"{name}：没有你用这个订单的链接进群的记录，不能自动补发。")
+            continue
+        try:
+            member = call("getChatMember", {"chat_id": invite["chat_id"], "user_id": int(user_id)}, opener=opener)
+        except TelegramError as exc:
+            notes.append(f"{name}：暂时查不到你的入群状态（{exc}），请稍后再试。")
+            continue
+        status = member.get("status")
+        if status == "kicked":
+            notes.append(f"{name}：你已被移出这个群，不能自动补发，请提交售后工单。")
+            continue
+        if status != "left" and not (status == "restricted" and not member.get("is_member")):
+            notes.append(f"{name}：你还在群里，不需要补发。")
+            continue
+        try:
+            link = create_invite(invite["chat_id"], f"订单 {order['order_no']}", opener=opener)
+        except TelegramError as exc:
+            notes.append(f"{name}：生成链接失败（{exc}），请稍后再试。")
+            continue
+        try:
+            call("revokeChatInviteLink", {"chat_id": invite["chat_id"], "invite_link": invite["url"]}, opener=opener)
+        except TelegramError:
+            pass
+        invite["url"] = link
+        fresh.append(invite)
+        records.append(f"{invite['chat_id']}\t{invite['title']}\t{utcnow()}")
+        notes.append(f"{name}：已补发新链接（这个群以后不能再补发）。")
+    if records:
+        get_db().execute(
+            """UPDATE orders SET delivered_content = ?,
+                   tg_reissues = CASE WHEN tg_reissues = '' THEN ? ELSE tg_reissues || char(10) || ? END
+               WHERE id = ?""",
+            (format_invites(invites), "\n".join(records), "\n".join(records), order["id"]),
+        )
+    buttons = [{"text": f"加入 {invite['title']}" if invite["title"] else "加入群组", "url": invite["url"]}
+               for invite in fresh]
+    send_message(chat_id, f"订单 {order['order_no']} 补发结果：\n" + "\n".join(notes), buttons, opener=opener)
 
 
 def handle_start(user: dict, chat_id, payload: str, *, opener=None) -> None:
@@ -440,8 +524,9 @@ def record_join(update: dict) -> None:
     display = " ".join(filter(None, [user.get("first_name"), user.get("last_name")]))
     if user.get("username"):
         display += f" @{user['username']}"
-    title = (update.get("chat") or {}).get("title") or ""
-    line = "\t".join(" ".join(str(part).split()) for part in (utcnow(), title, user.get("id", ""), display))
+    chat = update.get("chat") or {}
+    line = "\t".join(" ".join(str(part).split())
+                     for part in (utcnow(), chat.get("title") or "", user.get("id", ""), display, chat.get("id", "")))
     get_db().execute(
         """UPDATE orders SET tg_joins = CASE WHEN tg_joins = '' THEN ? ELSE tg_joins || char(10) || ? END
            WHERE order_no = ? AND delivery_type = 'telegram'""",
@@ -591,7 +676,7 @@ def send_orders(user: dict, chat_id, *, opener=None) -> None:
         if order["status"] == "pending":
             send_payment(order, opener=opener)
         elif order["delivered_content"]:
-            send_invites(order, opener=opener)
+            send_invites(order, opener=opener, rejoin=True)
         else:
             send_message(chat_id, f"订单 {order['order_no']} 已到账，入群链接正在生成，好了会马上发到这里。",
                          opener=opener)
@@ -611,6 +696,8 @@ def handle_callback(query: dict, *, opener=None) -> None:
         send_menu(chat["id"], opener=opener)
     elif data == "orders":
         send_orders(user, chat["id"], opener=opener)
+    elif data.startswith("rejoin:"):
+        rejoin(user, chat["id"], data[7:], opener=opener)
     elif data.startswith("buy:") and data[4:].isdigit():
         choose_payment(chat["id"], int(data[4:]), opener=opener)
     elif data.startswith("pay:"):

@@ -78,6 +78,7 @@ COLUMN_MIGRATIONS = [
     ("orders", "tg_claim", "TEXT NOT NULL DEFAULT ''"),
     ("orders", "tg_user_id", "TEXT NOT NULL DEFAULT ''"),
     ("orders", "tg_joins", "TEXT NOT NULL DEFAULT ''"),
+    ("orders", "tg_reissues", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 

@@ -36,7 +36,8 @@ TITLES = {CHAT: "VIP 群", CHAT2: "资源群"}
 class FakeTelegram:
     """按方法名返回结果；fail=True 时 createChatInviteLink 报错，fail_chat 只让这个群报错。"""
 
-    def __init__(self, fail=False, admin=True, updates=None, fail_chat=None):
+    def __init__(self, fail=False, admin=True, updates=None, fail_chat=None, member_status="left"):
+        self.member_status = member_status
         self.calls = []
         self.fail = fail
         self.fail_chat = fail_chat
@@ -55,6 +56,8 @@ class FakeTelegram:
             result = {"id": 42, "username": "join_bot", "first_name": "Join"}
         elif method == "getChat":
             result = {"id": int(params["chat_id"]), "title": TITLES[params["chat_id"]], "type": "supergroup"}
+        elif method == "getChatMember" and params["user_id"] != 42:  # 买家在群里的状态
+            result = {"status": self.member_status}
         elif method == "getChatMember":
             result = {"status": "administrator", "can_invite_users": True} if self.admin else {"status": "member"}
         elif method == "getUpdates":
@@ -137,7 +140,7 @@ class TelegramTests(CryptoTestBase):
         self.assertEqual(self.deliver(fake), 1)
         method, params, _ = fake.calls[-1]
         self.assertEqual((method, params["chat_id"], params["member_limit"]), ("createChatInviteLink", CHAT, 1))
-        self.assertEqual(self.order_row(order_no)["delivered_content"], "VIP 群\thttps://t.me/+invite1")
+        self.assertEqual(self.order_row(order_no)["delivered_content"], f"{CHAT}\tVIP 群\thttps://t.me/+invite1")
         page = self.client.get(f"/checkout/{order_no}").get_data(as_text=True)
         self.assertIn("https://t.me/+invite1", page)
         self.assertIn("只能使用一次", page)
@@ -166,7 +169,7 @@ class TelegramTests(CryptoTestBase):
         self.assertIn("重新生成入群链接", admin.get("/test-admin/orders").get_data(as_text=True))
         self.assertEqual(self.deliver(FakeTelegram()), 1)
         order = self.order_row(order_no)
-        self.assertEqual((order["delivered_content"], order["error_message"]), ("VIP 群\thttps://t.me/+invite1", ""))
+        self.assertEqual((order["delivered_content"], order["error_message"]), (f"{CHAT}\tVIP 群\thttps://t.me/+invite1", ""))
 
     def test_no_card_stock_needed_and_quantity_is_one(self):
         self.assertIn("付款后自动发入群链接", self.client.get("/").get_data(as_text=True))
@@ -267,7 +270,7 @@ class TelegramTests(CryptoTestBase):
         invites = [params["chat_id"] for method, params, _ in fake.calls if method == "createChatInviteLink"]
         self.assertEqual(invites, [CHAT, CHAT2])
         self.assertEqual(self.order_row(order_no)["delivered_content"],
-                         "VIP 群\thttps://t.me/+invite1\n资源群\thttps://t.me/+invite2")
+                         f"{CHAT}\tVIP 群\thttps://t.me/+invite1\n{CHAT2}\t资源群\thttps://t.me/+invite2")
         page = self.client.get(f"/checkout/{order_no}").get_data(as_text=True)
         self.assertIn("2 个群", page)
         self.assertIn("加入 VIP 群", page)
@@ -288,7 +291,8 @@ class TelegramTests(CryptoTestBase):
         self.assertEqual(len(telegram.parse_invites(self.order_row(order_no)["delivered_content"])), 2)
 
     def test_old_single_link_orders_still_display(self):
-        self.assertEqual(telegram.parse_invites("https://t.me/+old"), [{"title": "", "url": "https://t.me/+old"}])
+        self.assertEqual(telegram.parse_invites("https://t.me/+old"), [{"chat_id": "", "title": "", "url": "https://t.me/+old"}])
+        self.assertEqual(telegram.parse_invites("群\thttps://t.me/+old"), [{"chat_id": "", "title": "群", "url": "https://t.me/+old"}])
         order_no = self.order_tg()
         self.pay(order_no, "TXO")
         with self.app.app_context():
@@ -470,6 +474,67 @@ class TelegramTests(CryptoTestBase):
         methods = {method: params for method, params, _ in fake.calls}
         self.assertEqual([c["command"] for c in methods["setMyCommands"]["commands"]], ["start", "orders"])
         self.assertIn("自助入群", methods["setMyDescription"]["description"])
+
+    def bundle_paid_to(self, user_id):
+        """套餐订单：已付款、链接已生成、绑定 user_id；买家用订单链接进了 VIP 群（没进资源群）。"""
+        self.set_chats(f"{CHAT}\n{CHAT2}")
+        order_no = self.order_tg()
+        self.pay(order_no, f"TXR{user_id}")
+        with self.app.app_context():
+            get_db().execute("UPDATE orders SET tg_user_id = ? WHERE order_no = ?", (str(user_id), order_no))
+        self.deliver(FakeTelegram())
+        user = {"id": user_id, "first_name": "买家"}
+        self.poll(FakeTelegram(updates=[{"update_id": 90, "chat_member": {
+            "chat": {"id": int(CHAT), "title": "VIP 群", "type": "supergroup"}, "from": user, "date": 0,
+            "old_chat_member": {"status": "left", "user": user}, "new_chat_member": {"status": "member", "user": user},
+            "invite_link": {"invite_link": "https://t.me/+invite1", "name": f"订单 {order_no}", "member_limit": 1},
+        }}]))
+        return order_no
+
+    def test_rejoin_once_after_leaving(self):
+        order_no = self.bundle_paid_to(777)
+        self.assertEqual(telegram.parse_joins(self.order_row(order_no)["tg_joins"])[0]["chat_id"], CHAT)
+        # 我的订单里有补发按钮
+        fake = FakeTelegram(updates=[self.tap(91, 777, "orders")])
+        self.poll(fake)
+        self.assertEqual(fake.sent()[0]["reply_markup"]["inline_keyboard"][-1][0]["callback_data"], f"rejoin:{order_no}")
+
+        fake = FakeTelegram(updates=[self.tap(92, 777, f"rejoin:{order_no}")], member_status="left")
+        self.poll(fake)
+        created = [params["chat_id"] for method, params, _ in fake.calls if method == "createChatInviteLink"]
+        self.assertEqual(created, [CHAT])  # 只补发进过又退出的那个群
+        revoked = [params["invite_link"] for method, params, _ in fake.calls if method == "revokeChatInviteLink"]
+        self.assertEqual(revoked, ["https://t.me/+invite1"])
+        (reply,) = fake.sent()
+        self.assertIn("VIP 群：已补发新链接", reply["text"])
+        self.assertIn("资源群：没有你用这个订单的链接进群的记录", reply["text"])
+        self.assertEqual(reply["reply_markup"]["inline_keyboard"], [[{"text": "加入 VIP 群", "url": "https://t.me/+invite1"}]])
+        order = self.order_row(order_no)
+        self.assertEqual(order["delivered_content"],
+                         f"{CHAT}\tVIP 群\thttps://t.me/+invite1\n{CHAT2}\t资源群\thttps://t.me/+invite2")
+        self.assertEqual([item["chat_id"] for item in telegram.parse_reissues(order["tg_reissues"])], [CHAT])
+        page = self.admin_client().get("/test-admin/orders").get_data(as_text=True)
+        self.assertIn("退群补发：VIP 群", page)
+
+        # 同一个群只补发一次
+        fake = FakeTelegram(updates=[self.tap(93, 777, f"rejoin:{order_no}")], member_status="left")
+        self.poll(fake)
+        self.assertIn("VIP 群：已经补发过一次", fake.sent()[0]["text"])
+        self.assertNotIn("createChatInviteLink", [method for method, _, _ in fake.calls])
+
+    def test_rejoin_refused_when_still_in_group_kicked_or_not_owner(self):
+        order_no = self.bundle_paid_to(777)
+        for status, text in (("member", "你还在群里"), ("administrator", "你还在群里"), ("kicked", "你已被移出")):
+            fake = FakeTelegram(updates=[self.tap(100, 777, f"rejoin:{order_no}")], member_status=status)
+            with self.app.app_context():
+                telegram.set_state(telegram.OFFSET_KEY, "0")
+            self.poll(fake)
+            self.assertIn(f"VIP 群：{text}", fake.sent()[0]["text"])
+            self.assertNotIn("createChatInviteLink", [method for method, _, _ in fake.calls])
+        fake = FakeTelegram(updates=[self.tap(101, 888, f"rejoin:{order_no}")])
+        self.poll(fake)
+        self.assertIn("没有找到你的这个订单", fake.sent()[0]["text"])
+        self.assertEqual(self.order_row(order_no)["tg_reissues"], "")
 
     def test_expired_order_cannot_be_claimed(self):
         order_no = self.order_tg()

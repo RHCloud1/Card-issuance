@@ -102,6 +102,8 @@ CREATE TABLE IF NOT EXISTS orders (
     tg_user_id TEXT NOT NULL DEFAULT '',
     -- 用这个订单的链接进群的记录，一行一次「时间<TAB>群名<TAB>用户 ID<TAB>名字」
     tg_joins TEXT NOT NULL DEFAULT '',
+    -- 退群补发记录，一行一次「群 ID<TAB>群名<TAB>时间」，每个群最多一次
+    tg_reissues TEXT NOT NULL DEFAULT '',
     CHECK (quantity >= 1),
     CHECK (amount_cents >= 0),
     CHECK (status IN ('pending', 'fulfilled', 'expired', 'abnormal'))

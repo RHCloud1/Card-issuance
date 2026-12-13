@@ -33,6 +33,9 @@
                     {% for join in parse_tg_joins(order.tg_joins) %}
                         <br><small class="{{ 'error-text' if order.tg_user_id and join.user_id != order.tg_user_id else 'muted' }}">进群：{{ join.chat }} · {{ join.name }}（{{ join.user_id }}）{% if order.tg_user_id and join.user_id != order.tg_user_id %} 不是领取人{% endif %}</small>
                     {% endfor %}
+                    {% for item in parse_tg_reissues(order.tg_reissues) %}
+                        <br><small class="muted">退群补发：{{ item.title or item.chat_id }} · {{ item.at }}</small>
+                    {% endfor %}
                     {% if order.error_message %}<br><small class="muted">{{ order.error_message }}</small>{% endif %}
                 </td>
                 <td>{{ order.created_at }}</td>
