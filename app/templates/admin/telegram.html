@@ -10,12 +10,18 @@
     <div class="notice">
         商品的发货方式选「Telegram 入群」后，买家付款到账，机器人会自动生成一条只能用一次的群邀请链接发给买家，进群后永久有效。
         准备步骤：① 在 @BotFather 创建机器人，把 token 填在下面；② 把机器人拉进群并设为管理员，打开「邀请用户」权限；
-        ③ 在群里随便发一条消息，刷新本页，在「机器人所在的群」里复制群 ID；④ 新增商品，发货方式选「Telegram 入群」，填上群 ID。
+        ③ 在群里随便发一条消息，刷新本页，在「机器人所在的群」里复制群 ID；④ 新增商品，发货方式选「Telegram 入群」，填上群 ID（套餐填多个群，一行一个）。
+        买家在订单页点「让机器人私聊发给我」，机器人会把链接私聊发过去。
     </div>
 
     <h2>机器人</h2>
     {% if bot %}
         <p>已连接：<strong>@{{ bot.username }}</strong>（{{ bot.first_name }}）</p>
+        {% if not polling %}
+            <div class="notice error">后台任务没有开启（CRYPTO_WATCH_INTERVAL=0），机器人不会回复消息，也不会记录所在的群。</div>
+        {% elif poll_error %}
+            <div class="notice error">机器人收消息出错：{{ poll_error }}。如果是 Conflict，说明同一个机器人在别的地方也在收消息（别的服务器或设置了 webhook）。</div>
+        {% endif %}
     {% elif has_token %}
         <div class="notice error">已保存 token，但连接失败：{{ bot_error }}</div>
     {% else %}
@@ -41,9 +47,7 @@
 
     {% if bot %}
         <h2>机器人所在的群</h2>
-        {% if chats_error %}
-            <div class="notice error">读取失败：{{ chats_error }}</div>
-        {% elif chats %}
+        {% if chats %}
             <table>
                 <thead><tr><th>群名</th><th>类型</th><th>群 ID</th></tr></thead>
                 <tbody>
@@ -53,7 +57,7 @@
                 </tbody>
             </table>
         {% else %}
-            <p class="muted">最近 24 小时没有收到群消息。把机器人拉进群后，在群里发一条消息再刷新本页。</p>
+            <p class="muted">还没有记录到群。把机器人拉进群后，在群里发一条消息再刷新本页。</p>
         {% endif %}
     {% endif %}
 
@@ -66,15 +70,14 @@
                 <tr>
                     <td>{{ product.name }}{% if product.status != "active" %} <small class="muted">（下架）</small>{% endif %}</td>
                     <td>{{ product.price_cents|money(product.currency) }}</td>
-                    <td><code>{{ product.tg_chat_id }}</code></td>
+                    <td>{% for chat_id in product.tg_chat_id.split() %}<code>{{ chat_id }}</code><br>{% endfor %}</td>
                     <td>
                         {% if not bot %}
                             <span class="muted">机器人未连接</span>
-                        {% elif check and check.ok %}
-                            正常：{{ check.title }}
-                        {% elif check %}
-                            <span class="error-text">{{ check.problem }}</span>
                         {% endif %}
+                        {% for one in check or [] %}
+                            {% if one.ok %}正常：{{ one.title }}{% else %}<span class="error-text">{{ one.chat_id }}：{{ one.problem }}</span>{% endif %}<br>
+                        {% endfor %}
                     </td>
                     <td><a href="{{ url_for('admin_product_edit', product_id=product.id) }}">编辑</a></td>
                 </tr>

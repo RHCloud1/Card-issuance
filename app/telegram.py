@@ -3,14 +3,20 @@
 - 机器人 token 在后台「Telegram」页面填写，存在 app_state 表里，不进代码和环境变量。
 - 机器人要先拉进群（或频道）并设为管理员，打开「邀请用户 / Invite users via link」权限。
 - 每个订单一条链接：member_limit=1，进一个人后链接失效，转发给别人也用不了；进群后就是普通成员，永久有效。
+- 一个商品可以填多个群（套餐）：每个群各生成一条一次性链接，发货内容一行一条「群名<TAB>链接」。
 - 生成链接要访问 Telegram，不在数据库写锁里做：发货时订单先记为已付款（fulfilled，链接为空），
   付款后立即在后台线程里生成一次，之后扫描线程每轮重试还没拿到链接的订单。
+- 机器人私聊发链接：订单页的按钮打开 t.me/<机器人>?start=<订单领取码>，机器人把这个订单绑定到
+  第一个来领取的 Telegram 账号，把链接私聊发过去（还没生成好的，生成后自动发）。
+  收消息用 getUpdates 长轮询，后台线程跑，数据库租约保证只有一个进程在收。
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import secrets
 import threading
 import time
 import urllib.error
@@ -28,6 +34,16 @@ DELIVER_LEASE_KEY = "telegram:deliver"
 DELIVER_LEASE_SECONDS = 60
 # 每轮最多处理的订单数，Telegram 不通时不至于拖住扫描线程太久。
 DELIVER_BATCH = 20
+# 一个商品最多几个群
+MAX_CHATS = 10
+# 收消息（长轮询）的租约：持有者每轮续期，超时没续期别的进程接手。
+POLL_LEASE_KEY = "telegram:poll"
+POLL_LEASE_SECONDS = 90
+POLL_TIMEOUT = 25
+OFFSET_KEY = "telegram:offset"
+CHATS_KEY = "telegram:chats"
+USERNAME_KEY = "telegram:username"
+POLL_ERROR_KEY = "telegram:poll_error"
 
 _TOKEN_RE = re.compile(r"^\d{5,}:[A-Za-z0-9_-]{30,}$")
 _TOKEN_IN_TEXT = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
@@ -51,6 +67,30 @@ def is_valid_chat_id(chat_id: str) -> bool:
     return bool(_CHAT_ID_RE.match(chat_id or ""))
 
 
+def parse_chat_ids(text: str) -> list[str]:
+    """商品里的群 ID：换行、空格或逗号分隔，去重保序。"""
+    seen: list[str] = []
+    for part in re.split(r"[\s,，]+", text or ""):
+        if part and part not in seen:
+            seen.append(part)
+    return seen
+
+
+def new_claim() -> str:
+    """订单领取码，放在 t.me/<机器人>?start= 后面（只能用字母数字 _ -，最长 64）。"""
+    return secrets.token_urlsafe(24)
+
+
+def parse_invites(content: str) -> list[dict]:
+    """发货内容 → [{title, url}]；旧订单只有一行链接，没有群名。"""
+    invites = []
+    for line in (content or "").splitlines():
+        title, _, url = line.rpartition("\t")
+        if url.strip():
+            invites.append({"title": title.strip(), "url": url.strip()})
+    return invites
+
+
 # ---------------------------------------------------------------- token
 
 
@@ -59,22 +99,50 @@ def get_token() -> str:
     return row["value"] if row else ""
 
 
-def set_token(token: str) -> None:
+def get_state(key: str) -> str:
+    row = fetch_one("SELECT value FROM app_state WHERE key = ?", (key,))
+    return row["value"] if row else ""
+
+
+def set_state(key: str, value: str) -> None:
     get_db().execute(
         """INSERT INTO app_state (key, value) VALUES (?, ?)
            ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
-        (TOKEN_KEY, token),
+        (key, value),
     )
+
+
+def _forget_bot() -> None:
+    """换机器人后，旧机器人的消息位置、所在的群、用户名都作废。"""
+    get_db().execute(
+        "DELETE FROM app_state WHERE key IN (?, ?, ?, ?)",
+        (OFFSET_KEY, CHATS_KEY, USERNAME_KEY, POLL_ERROR_KEY),
+    )
+
+
+def set_token(token: str, username: str = "") -> None:
+    if token != get_token():
+        _forget_bot()
+    set_state(TOKEN_KEY, token)
+    if username:
+        set_state(USERNAME_KEY, username)
 
 
 def clear_token() -> None:
     get_db().execute("DELETE FROM app_state WHERE key = ?", (TOKEN_KEY,))
+    _forget_bot()
+
+
+def bot_username() -> str:
+    """订单页的「让机器人发给我」按钮用；没有 token 或还不知道用户名时返回空。"""
+    return get_state(USERNAME_KEY) if get_token() else ""
 
 
 # ---------------------------------------------------------------- Bot API
 
 
-def call(method: str, params: dict | None = None, *, token: str | None = None, opener=None):
+def call(method: str, params: dict | None = None, *, token: str | None = None, opener=None,
+         timeout: float = 15):
     token = token if token is not None else get_token()
     if not token:
         raise TelegramError("还没有设置机器人 token。")
@@ -84,7 +152,7 @@ def call(method: str, params: dict | None = None, *, token: str | None = None, o
         headers={"Content-Type": "application/json", "User-Agent": "card-issuance/1.0"},
     )
     try:
-        with (opener or urllib.request.urlopen)(request, timeout=15) as response:
+        with (opener or urllib.request.urlopen)(request, timeout=timeout) as response:
             body = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:
@@ -123,21 +191,26 @@ def check_chat(chat_id: str, *, opener=None) -> dict:
     return info
 
 
-def recent_chats(*, opener=None) -> list[dict]:
-    """从机器人最近 24 小时收到的更新里找出它所在的群，方便填群 ID（设置了 webhook 时用不了）。"""
-    updates = call("getUpdates", {"allowed_updates": ["my_chat_member", "message", "channel_post"]},
-                   opener=opener) or []
-    chats: dict[str, dict] = {}
-    for update in updates:
-        for key in ("my_chat_member", "message", "channel_post"):
-            chat = (update.get(key) or {}).get("chat")
-            if chat and chat.get("type") in {"group", "supergroup", "channel"}:
-                chats[str(chat["id"])] = {
-                    "id": str(chat["id"]),
-                    "title": chat.get("title") or "",
-                    "type": chat.get("type"),
-                }
-    return list(chats.values())
+def recent_chats() -> list[dict]:
+    """机器人所在的群（收消息时记下来的），方便在后台复制群 ID。"""
+    try:
+        chats = json.loads(get_state(CHATS_KEY) or "{}")
+    except ValueError:
+        chats = {}
+    return sorted(chats.values(), key=lambda chat: chat.get("seen", ""), reverse=True)
+
+
+def _remember_chat(chat: dict, gone: bool = False) -> None:
+    try:
+        chats = json.loads(get_state(CHATS_KEY) or "{}")
+    except ValueError:
+        chats = {}
+    key = str(chat["id"])
+    if gone:
+        chats.pop(key, None)
+    else:
+        chats[key] = {"id": key, "title": chat.get("title") or "", "type": chat.get("type"), "seen": utcnow()}
+    set_state(CHATS_KEY, json.dumps(chats, ensure_ascii=False))
 
 
 def create_invite(chat_id: str, name: str, *, opener=None) -> str:
@@ -150,6 +223,32 @@ def create_invite(chat_id: str, name: str, *, opener=None) -> str:
     if not link.startswith("https://t.me/"):
         raise TelegramError("Telegram 没有返回邀请链接。")
     return link
+
+
+def create_invites(chat_ids: list[str], name: str, *, opener=None) -> str:
+    """每个群一条一次性链接，返回发货内容（一行一条「群名<TAB>链接」）。
+
+    中途失败就把已经生成的撤销掉，下次重试整单重新生成。
+    """
+    lines: list[str] = []
+    created: list[tuple[str, str]] = []
+    try:
+        for chat_id in chat_ids:
+            try:
+                title = call("getChat", {"chat_id": chat_id}, opener=opener).get("title") or ""
+            except TelegramError:
+                title = ""
+            link = create_invite(chat_id, name, opener=opener)
+            created.append((chat_id, link))
+            lines.append(f"{' '.join(title.split())}\t{link}")
+    except TelegramError:
+        for chat_id, link in created:
+            try:
+                call("revokeChatInviteLink", {"chat_id": chat_id, "invite_link": link}, opener=opener)
+            except TelegramError:
+                pass
+        raise
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- 发货
@@ -203,9 +302,10 @@ def deliver_pending(order_no: str | None = None, *, force: bool = False, opener=
             if current["delivered_content"]:
                 continue
             try:
-                if not order["tg_chat_id"]:
+                chat_ids = parse_chat_ids(order["tg_chat_id"])
+                if not chat_ids:
                     raise TelegramError("商品没有设置群组。")
-                link = create_invite(order["tg_chat_id"], f"订单 {order['order_no']}", opener=opener)
+                content = create_invites(chat_ids, f"订单 {order['order_no']}", opener=opener)
             except TelegramError as exc:
                 get_db().execute(
                     "UPDATE orders SET error_message = ? WHERE id = ? AND delivered_content = ''",
@@ -216,9 +316,16 @@ def deliver_pending(order_no: str | None = None, *, force: bool = False, opener=
             get_db().execute(
                 """UPDATE orders SET delivered_content = ?, error_message = '', completed_at = ?
                    WHERE id = ? AND delivered_content = ''""",
-                (link, utcnow(), order["id"]),
+                (content, utcnow(), order["id"]),
             )
             done += 1
+            # 买家已经在机器人里领取过（链接那时还没好）：现在私聊发过去
+            order = fetch_one("SELECT * FROM orders WHERE id = ?", (order["id"],))
+            if order["tg_user_id"]:
+                try:
+                    send_invites(order, opener=opener)
+                except TelegramError as exc:
+                    current_app.logger.warning("Telegram DM failed for %s: %s", order["order_no"], exc)
     finally:
         _release_lease()
     return done
@@ -246,3 +353,169 @@ def deliver_soon(app) -> None:
     except Exception:
         _deliver_lock.release()
         raise
+
+
+# ---------------------------------------------------------------- 机器人收消息
+
+
+def send_message(chat_id, text: str, buttons: list[dict] | None = None, *, opener=None) -> None:
+    params = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if buttons:
+        params["reply_markup"] = {"inline_keyboard": [[button] for button in buttons]}
+    call("sendMessage", params, opener=opener)
+
+
+def send_invites(order, *, opener=None) -> None:
+    invites = parse_invites(order["delivered_content"])
+    lines = [f"订单 {order['order_no']}（{order['product_name']}）的入群链接："]
+    for index, invite in enumerate(invites, 1):
+        lines.append(f"{index}. {invite['title'] or '入群链接'}：{invite['url']}")
+    lines.append("每条链接只能用一次，请用当前这个 Telegram 账号点开，不要转发给别人。进群后永久有效。")
+    buttons = [{"text": f"加入 {invite['title']}" if invite["title"] else "加入群组", "url": invite["url"]}
+               for invite in invites]
+    send_message(order["tg_user_id"], "\n".join(lines), buttons, opener=opener)
+
+
+def _shop_urls() -> list[str]:
+    rows = fetch_all("SELECT domain FROM sites WHERE kind = 'telegram' AND is_active = 1 ORDER BY id")
+    return [f"https://{row['domain']}/" for row in rows]
+
+
+def handle_start(user: dict, chat_id, payload: str, *, opener=None) -> None:
+    if not payload:
+        text = "你好！在网站上选好套餐付款，然后在订单页点「让机器人发给我」，入群链接会自动发到这里。"
+        urls = _shop_urls()
+        if urls:
+            text += "\n\n购买入口：" + " ".join(urls)
+        send_message(chat_id, text, opener=opener)
+        return
+    order = fetch_one(
+        "SELECT * FROM orders WHERE tg_claim = ? AND delivery_type = 'telegram'", (payload[:64],)
+    )
+    if not order:
+        send_message(chat_id, "没有找到这个订单。请回到网站订单页，重新点「让机器人发给我」。", opener=opener)
+        return
+    if order["status"] != "fulfilled":
+        send_message(chat_id, f"订单 {order['order_no']} 还没有确认到账。付款到账后再点一次订单页的按钮。",
+                     opener=opener)
+        return
+    # 先绑定再看链接，和生成链接那边的顺序相反，两边并发时至少有一边会发出去。
+    user_id = str(user["id"])
+    get_db().execute(
+        "UPDATE orders SET tg_user_id = ? WHERE id = ? AND tg_user_id = ''", (user_id, order["id"])
+    )
+    order = fetch_one("SELECT * FROM orders WHERE id = ?", (order["id"],))
+    if order["tg_user_id"] != user_id:
+        send_message(chat_id, f"订单 {order['order_no']} 已经由另一个 Telegram 账号领取过了。"
+                     "如果不是你本人操作，请在网站提交售后工单并附上订单号。", opener=opener)
+        return
+    if order["delivered_content"]:
+        send_invites(order, opener=opener)
+    else:
+        send_message(chat_id, f"订单 {order['order_no']} 已到账，入群链接正在生成，好了会马上发到这里。",
+                     opener=opener)
+        deliver_soon(current_app._get_current_object())
+
+
+def handle_update(update: dict, *, opener=None) -> None:
+    member = update.get("my_chat_member")
+    if member:
+        status = (member.get("new_chat_member") or {}).get("status")
+        if member["chat"].get("type") in {"group", "supergroup", "channel"}:
+            _remember_chat(member["chat"], gone=status in {"left", "kicked"})
+        return
+    message = update.get("message") or update.get("channel_post")
+    if not message:
+        return
+    chat = message.get("chat") or {}
+    if chat.get("type") in {"group", "supergroup", "channel"}:
+        _remember_chat(chat)
+        return
+    if chat.get("type") != "private" or not message.get("from"):
+        return
+    text = (message.get("text") or "").strip()
+    if text.startswith("/start"):
+        command, _, payload = text.partition(" ")
+        if command in {"/start", f"/start@{get_state(USERNAME_KEY)}"}:
+            handle_start(message["from"], chat["id"], payload.strip(), opener=opener)
+            return
+    handle_start(message["from"], chat["id"], "", opener=opener)
+
+
+def poll_once(*, timeout: int = 0, opener=None) -> int:
+    """取一批新消息处理掉，返回处理条数。消息位置存在 app_state 里，换进程也不会重复处理。"""
+    if not get_state(USERNAME_KEY):
+        set_state(USERNAME_KEY, get_me(opener=opener).get("username") or "")
+    offset = int(get_state(OFFSET_KEY) or 0)
+    updates = call(
+        "getUpdates",
+        {"offset": offset, "timeout": timeout, "allowed_updates": ["message", "channel_post", "my_chat_member"]},
+        opener=opener, timeout=timeout + 15,
+    ) or []
+    for update in updates:
+        try:
+            handle_update(update, opener=opener)
+        except Exception:  # 一条消息出错不能卡住后面的
+            current_app.logger.exception("Telegram update %s failed", update.get("update_id"))
+        set_state(OFFSET_KEY, str(update["update_id"] + 1))
+    set_state(POLL_ERROR_KEY, "")
+    return len(updates)
+
+
+def _hold_poll_lease(owner: str) -> bool:
+    db = get_db()
+    now = time.time()
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        row = db.execute("SELECT value FROM app_state WHERE key = ?", (POLL_LEASE_KEY,)).fetchone()
+        if row:
+            holder, _, stamp = row["value"].rpartition("@")
+            if holder != owner and now - float(stamp or 0) < POLL_LEASE_SECONDS:
+                db.rollback()
+                return False
+        db.execute(
+            """INSERT INTO app_state (key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            (POLL_LEASE_KEY, f"{owner}@{now!r}"),
+        )
+        db.commit()
+        return True
+    except Exception:
+        if db.in_transaction:
+            db.rollback()
+        raise
+
+
+def start_poller(app) -> None:
+    """每个 worker 起一个守护线程，拿到租约的那个负责收消息。"""
+    if getattr(app, "_telegram_poller_started", False):
+        return
+    app._telegram_poller_started = True
+    owner = f"{os.getpid()}-{secrets.token_hex(4)}"
+
+    def loop():
+        failures = 0
+        while True:
+            wait = 20
+            try:
+                with app.app_context():
+                    if get_token() and _hold_poll_lease(owner):
+                        poll_once(timeout=POLL_TIMEOUT)
+                        failures, wait = 0, 0
+            except TelegramError as exc:
+                # 常见：同一个机器人在别处也在收消息（Conflict），或设置了 webhook
+                failures += 1
+                wait = min(300, 15 * 2 ** min(failures, 5))
+                try:
+                    with app.app_context():
+                        set_state(POLL_ERROR_KEY, f"{utcnow()} {exc}")
+                except Exception:
+                    pass
+                app.logger.warning("Telegram polling failed: %s", exc)
+            except Exception:
+                wait = 30
+                app.logger.exception("Telegram polling iteration failed")
+            if wait:
+                time.sleep(wait)
+
+    threading.Thread(target=loop, name="telegram-poller", daemon=True).start()

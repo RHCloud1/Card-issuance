@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS products (
     buy_limit INTEGER NOT NULL DEFAULT 1,
     -- 发货方式：cards = 发卡密；telegram = 付款后生成一次性群邀请链接（见 app/telegram.py）
     delivery_type TEXT NOT NULL DEFAULT 'cards',
+    -- 入群商品的群 ID，多个群（套餐）一行一个
     tg_chat_id TEXT NOT NULL DEFAULT '',
     site_id INTEGER,
     created_at TEXT NOT NULL,
@@ -96,6 +97,9 @@ CREATE TABLE IF NOT EXISTS orders (
     gateway_request_id INTEGER,
     delivery_type TEXT NOT NULL DEFAULT 'cards',
     site_id INTEGER,
+    -- 入群订单：机器人领取码（t.me/<机器人>?start=…）和领取它的 Telegram 用户
+    tg_claim TEXT NOT NULL DEFAULT '',
+    tg_user_id TEXT NOT NULL DEFAULT '',
     CHECK (quantity >= 1),
     CHECK (amount_cents >= 0),
     CHECK (status IN ('pending', 'fulfilled', 'expired', 'abnormal'))

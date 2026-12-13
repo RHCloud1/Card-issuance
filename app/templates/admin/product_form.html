@@ -56,8 +56,8 @@
         </label>
         <label id="tgChatField">
             Telegram 群组 ID
-            <input type="text" name="tg_chat_id" value="{{ product.tg_chat_id if product else '' }}" placeholder="-1001234567890 或 @公开群用户名">
-            <small>先把机器人拉进群并设为管理员（打开「邀请用户」权限），再到「Telegram」页面查找群 ID。</small>
+            <textarea name="tg_chat_id" rows="3" placeholder="-1001234567890 或 @公开群用户名&#10;套餐填多个群，一行一个">{{ product.tg_chat_id if product else '' }}</textarea>
+            <small>先把机器人拉进群并设为管理员（打开「邀请用户」权限），再到「Telegram」页面查找群 ID。填多个群就是套餐：付款后每个群各发一条一次性链接。</small>
         </label>
         <label>
             单次限购

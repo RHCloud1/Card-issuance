@@ -131,6 +131,8 @@ def create_app() -> Flask:
             "site_label": sites.site_label,
             "public_url": sites.public_url,
             "asset_url": asset_url,
+            "tg_bot_username": telegram.bot_username,
+            "parse_invites": telegram.parse_invites,
         }
 
     @app.before_request
@@ -792,34 +794,33 @@ def create_app() -> Flask:
                     except telegram.TelegramError as exc:
                         flash(f"token 验证失败：{exc}", "error")
                     else:
-                        telegram.set_token(token)
+                        telegram.set_token(token, me.get("username") or "")
                         flash(f"已保存，机器人 @{me.get('username')}。", "success")
             elif action == "clear_token":
                 telegram.clear_token()
                 flash("已删除机器人 token，入群商品暂时不能购买。", "success")
             return redirect(url_for("admin_telegram"))
-        bot, bot_error, chats, chats_error = None, "", [], ""
+        bot, bot_error = None, ""
         if telegram.get_token():
             try:
                 bot = telegram.get_me()
-                chats = telegram.recent_chats()
             except telegram.TelegramError as exc:
-                if bot:
-                    chats_error = str(exc)
-                else:
-                    bot_error = str(exc)
+                bot_error = str(exc)
         products = fetch_all(
             "SELECT * FROM products WHERE delivery_type = 'telegram' ORDER BY sort_order ASC, id DESC"
         )
         checks = {}
         if bot:
             for product in products:
-                if product["tg_chat_id"]:
-                    checks[product["id"]] = telegram.check_chat(product["tg_chat_id"])
+                checks[product["id"]] = [
+                    telegram.check_chat(chat_id) for chat_id in telegram.parse_chat_ids(product["tg_chat_id"])
+                ]
         pending = telegram.pending_orders()
         return render_template(
             "admin/telegram.html", bot=bot, bot_error=bot_error, has_token=bool(telegram.get_token()),
-            chats=chats, chats_error=chats_error, products=products, checks=checks, pending=pending,
+            chats=telegram.recent_chats(), poll_error=telegram.get_state(telegram.POLL_ERROR_KEY),
+            polling=app.config["CRYPTO_WATCH_INTERVAL"] > 0,
+            products=products, checks=checks, pending=pending,
         )
 
     @app.post(f"{admin_path}/orders/<order_no>/telegram-retry")
@@ -1116,6 +1117,9 @@ def create_app() -> Flask:
 
     gateway.register(app)
     crypto.start_background_watcher(app, app.config["CRYPTO_WATCH_INTERVAL"])
+    if app.config["CRYPTO_WATCH_INTERVAL"] > 0:
+        # 机器人收消息（私聊发链接、记录所在的群）也是后台任务，和扫描线程一起开关
+        telegram.start_poller(app)
     return app
 
 
@@ -1589,8 +1593,9 @@ def create_order(
             INSERT INTO orders
                 (order_no, product_id, product_name, quantity, contact, email,
                  query_password_hash, amount_cents, currency, status, payment_provider,
-                 crypto_amount, crypto_address, client_ip, expires_at, created_at, delivery_type, site_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+                 crypto_amount, crypto_address, client_ip, expires_at, created_at, delivery_type, site_id,
+                 tg_claim)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 order_no,
@@ -1610,6 +1615,7 @@ def create_order(
                 now,
                 product["delivery_type"],
                 site_id,
+                telegram.new_claim() if is_telegram else "",
             ),
         )
         order_id = cursor.lastrowid
@@ -1878,8 +1884,12 @@ def save_product(product_id: int | None = None) -> int:
     if not name:
         raise ValueError("商品名称不能为空。")
     if delivery_type == "telegram":
-        if not telegram.is_valid_chat_id(tg_chat_id):
-            raise ValueError("请填写群组 ID（像 -1001234567890）或公开群的 @用户名。")
+        chat_ids = telegram.parse_chat_ids(tg_chat_id)
+        if not chat_ids or not all(telegram.is_valid_chat_id(chat_id) for chat_id in chat_ids):
+            raise ValueError("请填写群组 ID（像 -1001234567890）或公开群的 @用户名，多个群一行一个。")
+        if len(chat_ids) > telegram.MAX_CHATS:
+            raise ValueError(f"一个商品最多 {telegram.MAX_CHATS} 个群。")
+        tg_chat_id = "\n".join(chat_ids)
         buy_limit = 1
     else:
         tg_chat_id = ""

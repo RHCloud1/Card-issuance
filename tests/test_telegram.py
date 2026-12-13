@@ -29,14 +29,23 @@ class FakeResponse(io.BytesIO):
         return False
 
 
-class FakeTelegram:
-    """按方法名返回结果；fail=True 时 createChatInviteLink 报错。"""
+CHAT2 = "-1009876543210"
+TITLES = {CHAT: "VIP 群", CHAT2: "资源群"}
 
-    def __init__(self, fail=False, admin=True):
+
+class FakeTelegram:
+    """按方法名返回结果；fail=True 时 createChatInviteLink 报错，fail_chat 只让这个群报错。"""
+
+    def __init__(self, fail=False, admin=True, updates=None, fail_chat=None):
         self.calls = []
         self.fail = fail
+        self.fail_chat = fail_chat
         self.admin = admin
         self.links = 0
+        self.updates = updates or []
+
+    def sent(self):
+        return [params for method, params, _ in self.calls if method == "sendMessage"]
 
     def __call__(self, request, timeout):
         method = request.full_url.rsplit("/", 1)[1]
@@ -45,13 +54,15 @@ class FakeTelegram:
         if method == "getMe":
             result = {"id": 42, "username": "join_bot", "first_name": "Join"}
         elif method == "getChat":
-            result = {"id": int(CHAT), "title": "VIP 群", "type": "supergroup"}
+            result = {"id": int(params["chat_id"]), "title": TITLES[params["chat_id"]], "type": "supergroup"}
         elif method == "getChatMember":
             result = {"status": "administrator", "can_invite_users": True} if self.admin else {"status": "member"}
         elif method == "getUpdates":
-            result = [{"update_id": 1, "my_chat_member": {"chat": {"id": int(CHAT), "title": "VIP 群", "type": "supergroup"}}}]
+            result = [update for update in self.updates if update["update_id"] >= params.get("offset", 0)]
+        elif method in {"sendMessage", "revokeChatInviteLink"}:
+            result = {}
         elif method == "createChatInviteLink":
-            if self.fail:
+            if self.fail or params["chat_id"] == self.fail_chat:
                 return FakeResponse(json.dumps({"ok": False, "description": "Bad Request: not enough rights"}).encode())
             self.links += 1
             result = {"invite_link": f"https://t.me/+invite{self.links}", "member_limit": params.get("member_limit")}
@@ -77,7 +88,7 @@ class TelegramTests(CryptoTestBase):
                    VALUES (?, 'VIP 群', 1000, 'USDT', 'active', 1, 'telegram', ?, ?, ?)""",
                 (category, CHAT, now, now),
             ).lastrowid
-            telegram.set_token(TOKEN)
+            telegram.set_token(TOKEN, "join_bot")
 
     def order_tg(self, client=None):
         client = client or self.client
@@ -92,6 +103,18 @@ class TelegramTests(CryptoTestBase):
     def deliver(self, fake, **kw):
         with self.app.app_context():
             return telegram.deliver_pending(opener=fake, **kw)
+
+    def poll(self, fake):
+        with self.app.app_context():
+            return telegram.poll_once(opener=fake)
+
+    def pay(self, order_no, tx):
+        self.scan(self.transfer(self.order_row(order_no)["crypto_amount"], tx=tx))
+        self.assertEqual(self.order_row(order_no)["status"], "fulfilled")
+
+    def set_chats(self, chats):
+        with self.app.app_context():
+            get_db().execute("UPDATE products SET tg_chat_id = ? WHERE id = ?", (chats, self.tg_product))
 
     # ------------------------------------------------------------ tests
 
@@ -113,7 +136,7 @@ class TelegramTests(CryptoTestBase):
         self.assertEqual(self.deliver(fake), 1)
         method, params, _ = fake.calls[-1]
         self.assertEqual((method, params["chat_id"], params["member_limit"]), ("createChatInviteLink", CHAT, 1))
-        self.assertEqual(self.order_row(order_no)["delivered_content"], "https://t.me/+invite1")
+        self.assertEqual(self.order_row(order_no)["delivered_content"], "VIP 群\thttps://t.me/+invite1")
         page = self.client.get(f"/checkout/{order_no}").get_data(as_text=True)
         self.assertIn("https://t.me/+invite1", page)
         self.assertIn("只能使用一次", page)
@@ -142,7 +165,7 @@ class TelegramTests(CryptoTestBase):
         self.assertIn("重新生成入群链接", admin.get("/test-admin/orders").get_data(as_text=True))
         self.assertEqual(self.deliver(FakeTelegram()), 1)
         order = self.order_row(order_no)
-        self.assertEqual((order["delivered_content"], order["error_message"]), ("https://t.me/+invite1", ""))
+        self.assertEqual((order["delivered_content"], order["error_message"]), ("VIP 群\thttps://t.me/+invite1", ""))
 
     def test_no_card_stock_needed_and_quantity_is_one(self):
         self.assertIn("付款后自动发入群链接", self.client.get("/").get_data(as_text=True))
@@ -180,11 +203,14 @@ class TelegramTests(CryptoTestBase):
 
     def test_admin_page_token_and_checks(self):
         admin = self.admin_client()
+        self.poll(FakeTelegram(updates=[{"update_id": 1, "my_chat_member": {
+            "chat": {"id": int(CHAT2), "title": "资源群", "type": "supergroup"},
+            "new_chat_member": {"status": "administrator"}}}]))
         fake = FakeTelegram()
         with patch("urllib.request.urlopen", fake):
             page = admin.get("/test-admin/telegram").get_data(as_text=True)
             self.assertIn("@join_bot", page)
-            self.assertIn(CHAT, page)
+            self.assertIn(CHAT2, page)  # 机器人所在的群
             self.assertIn("正常：VIP 群", page)
             self.assertNotIn(TOKEN, page)
             bad = admin.post("/test-admin/telegram", data={
@@ -210,10 +236,160 @@ class TelegramTests(CryptoTestBase):
         page = admin.post("/test-admin/products/new", data={**data, "csrf_token": self.token(admin, "/test-admin/products/new")},
                           follow_redirects=True).get_data(as_text=True)
         self.assertIn("请填写群组 ID", page)
+        page = admin.post("/test-admin/products/new", data={
+            **data, "tg_chat_id": "-1001234567890\nabc", "csrf_token": self.token(admin, "/test-admin/products/new"),
+        }, follow_redirects=True).get_data(as_text=True)
+        self.assertIn("请填写群组 ID", page)
         admin.post("/test-admin/products/new", data={**data, "tg_chat_id": "@vip_group",
                                                     "csrf_token": self.token(admin, "/test-admin/products/new")})
         product = self.rows("SELECT * FROM products WHERE name = '群'")[0]
         self.assertEqual((product["delivery_type"], product["tg_chat_id"], product["buy_limit"]), ("telegram", "@vip_group", 1))
+        # 套餐：多个群，换行 / 逗号 / 空格都行，去重
+        admin.post("/test-admin/products/new", data={
+            **data, "name": "全部群", "tg_chat_id": f"{CHAT}, {CHAT2}\r\n{CHAT}",
+            "csrf_token": self.token(admin, "/test-admin/products/new"),
+        })
+        bundle = self.rows("SELECT * FROM products WHERE name = '全部群'")[0]
+        self.assertEqual(bundle["tg_chat_id"], f"{CHAT}\n{CHAT2}")
+        too_many = "\n".join(f"-100{n:010d}" for n in range(telegram.MAX_CHATS + 1))
+        page = admin.post("/test-admin/products/new", data={
+            **data, "name": "太多", "tg_chat_id": too_many, "csrf_token": self.token(admin, "/test-admin/products/new"),
+        }, follow_redirects=True).get_data(as_text=True)
+        self.assertIn(f"最多 {telegram.MAX_CHATS} 个群", page)
+
+    def test_bundle_gets_one_link_per_group(self):
+        self.set_chats(f"{CHAT}\n{CHAT2}")
+        order_no = self.order_tg()
+        self.pay(order_no, "TXB")
+        fake = FakeTelegram()
+        self.assertEqual(self.deliver(fake), 1)
+        invites = [params["chat_id"] for method, params, _ in fake.calls if method == "createChatInviteLink"]
+        self.assertEqual(invites, [CHAT, CHAT2])
+        self.assertEqual(self.order_row(order_no)["delivered_content"],
+                         "VIP 群\thttps://t.me/+invite1\n资源群\thttps://t.me/+invite2")
+        page = self.client.get(f"/checkout/{order_no}").get_data(as_text=True)
+        self.assertIn("2 个群", page)
+        self.assertIn("加入 VIP 群", page)
+        self.assertIn("加入 资源群", page)
+        self.assertIn("https://t.me/+invite2", page)
+
+    def test_bundle_failure_revokes_and_retries_whole_order(self):
+        self.set_chats(f"{CHAT}\n{CHAT2}")
+        order_no = self.order_tg()
+        self.pay(order_no, "TXBF")
+        fake = FakeTelegram(fail_chat=CHAT2)
+        self.assertEqual(self.deliver(fake), 0)
+        revoked = [params for method, params, _ in fake.calls if method == "revokeChatInviteLink"]
+        self.assertEqual(revoked, [{"chat_id": CHAT, "invite_link": "https://t.me/+invite1"}])
+        self.assertEqual(self.order_row(order_no)["delivered_content"], "")
+        self.assertIn("not enough rights", self.order_row(order_no)["error_message"])
+        self.assertEqual(self.deliver(FakeTelegram()), 1)
+        self.assertEqual(len(telegram.parse_invites(self.order_row(order_no)["delivered_content"])), 2)
+
+    def test_old_single_link_orders_still_display(self):
+        self.assertEqual(telegram.parse_invites("https://t.me/+old"), [{"title": "", "url": "https://t.me/+old"}])
+        order_no = self.order_tg()
+        self.pay(order_no, "TXO")
+        with self.app.app_context():
+            get_db().execute("UPDATE orders SET delivered_content = 'https://t.me/+old' WHERE order_no = ?", (order_no,))
+        page = self.client.get(f"/checkout/{order_no}").get_data(as_text=True)
+        self.assertIn('href="https://t.me/+old"', page)
+        self.assertIn("打开 Telegram 加入群组", page)
+
+    @staticmethod
+    def start(update_id, user_id, payload=""):
+        text = f"/start {payload}".strip()
+        return {"update_id": update_id, "message": {
+            "message_id": update_id, "text": text,
+            "from": {"id": user_id, "first_name": "U"}, "chat": {"id": user_id, "type": "private"},
+        }}
+
+    def test_bot_sends_links_to_first_claimer_only(self):
+        order_no = self.order_tg()
+        claim = self.order_row(order_no)["tg_claim"]
+        self.assertGreaterEqual(len(claim), 30)
+        # 没付款前领取：提示还没到账，不绑定
+        fake = FakeTelegram(updates=[self.start(10, 777, claim)])
+        self.assertEqual(self.poll(fake), 1)
+        self.assertIn("还没有确认到账", fake.sent()[0]["text"])
+        self.assertEqual(self.order_row(order_no)["tg_user_id"], "")
+
+        self.pay(order_no, "TXBOT")
+        self.deliver(FakeTelegram())
+        page = self.client.get(f"/checkout/{order_no}").get_data(as_text=True)
+        self.assertIn(f"https://t.me/join_bot?start={claim}", page)
+        self.assertIn("让机器人私聊发给我", page)
+
+        fake = FakeTelegram(updates=[self.start(11, 777, claim), self.start(12, 888, claim), self.start(13, 777, claim)])
+        self.assertEqual(self.poll(fake), 3)
+        first, other, again = fake.sent()
+        self.assertEqual(first["chat_id"], "777")
+        self.assertIn("https://t.me/+invite1", first["text"])
+        self.assertEqual(first["reply_markup"]["inline_keyboard"], [[{"text": "加入 VIP 群", "url": "https://t.me/+invite1"}]])
+        self.assertEqual(other["chat_id"], 888)
+        self.assertIn("另一个 Telegram 账号", other["text"])
+        self.assertNotIn("invite1", other["text"])
+        self.assertIn("https://t.me/+invite1", again["text"])
+        self.assertEqual(self.order_row(order_no)["tg_user_id"], "777")
+        # 消息位置记住了，同一批不会再处理
+        self.assertEqual(self.poll(fake), 0)
+
+    def test_claim_before_link_is_ready_gets_link_later(self):
+        order_no = self.order_tg()
+        self.pay(order_no, "TXLATE")
+        claim = self.order_row(order_no)["tg_claim"]
+        page = self.client.get(f"/checkout/{order_no}").get_data(as_text=True)
+        self.assertIn(f"?start={claim}", page)  # 链接还在生成时也能先去机器人那里等
+        fake = FakeTelegram(updates=[self.start(20, 555, claim)])
+        self.poll(fake)
+        self.assertIn("正在生成", fake.sent()[0]["text"])
+        fake = FakeTelegram()
+        self.assertEqual(self.deliver(fake), 1)
+        (message,) = fake.sent()
+        self.assertEqual(message["chat_id"], "555")
+        self.assertIn("https://t.me/+invite1", message["text"])
+
+    def test_unknown_claim_and_plain_start(self):
+        with self.app.app_context():
+            get_db().execute(
+                """INSERT INTO sites (domain, name, theme, kind, is_active, created_at, updated_at)
+                   VALUES ('join.example', '入群', 'nightfall', 'telegram', 1, ?, ?)""", (utcnow(), utcnow()))
+        fake = FakeTelegram(updates=[self.start(30, 1, "nope"), self.start(31, 1), {
+            "update_id": 32, "message": {"text": "你好", "from": {"id": 1}, "chat": {"id": 1, "type": "private"}}}])
+        self.poll(fake)
+        unknown, plain, hello = fake.sent()
+        self.assertIn("没有找到这个订单", unknown["text"])
+        self.assertIn("https://join.example/", plain["text"])
+        self.assertIn("让机器人发给我", hello["text"])
+
+    def test_bot_remembers_its_groups(self):
+        group = {"id": int(CHAT), "title": "VIP 群", "type": "supergroup"}
+        fake = FakeTelegram(updates=[
+            {"update_id": 1, "message": {"text": "hi", "from": {"id": 5}, "chat": group}},
+            {"update_id": 2, "my_chat_member": {"chat": {"id": int(CHAT2), "title": "资源群", "type": "supergroup"},
+                                                "new_chat_member": {"status": "administrator"}}},
+        ])
+        self.assertEqual(self.poll(fake), 2)
+        self.assertEqual(fake.sent(), [])  # 群消息不回复
+        with self.app.app_context():
+            self.assertEqual({chat["id"] for chat in telegram.recent_chats()}, {CHAT, CHAT2})
+            self.assertEqual(telegram.get_state(telegram.OFFSET_KEY), "3")
+        self.poll(FakeTelegram(updates=[{"update_id": 3, "my_chat_member": {
+            "chat": {"id": int(CHAT2), "title": "资源群", "type": "supergroup"}, "new_chat_member": {"status": "left"}}}]))
+        with self.app.app_context():
+            self.assertEqual([chat["id"] for chat in telegram.recent_chats()], [CHAT])
+            # 换机器人：旧机器人的群和消息位置作废
+            telegram.set_token("987654321:" + "B" * 35)
+            self.assertEqual((telegram.recent_chats(), telegram.get_state(telegram.OFFSET_KEY), telegram.bot_username()),
+                             ([], "", ""))
+
+    def test_poll_lease_single_holder(self):
+        with self.app.app_context():
+            self.assertTrue(telegram._hold_poll_lease("a"))
+            self.assertTrue(telegram._hold_poll_lease("a"))
+            self.assertFalse(telegram._hold_poll_lease("b"))
+            get_db().execute("UPDATE app_state SET value = 'a@1.0' WHERE key = ?", (telegram.POLL_LEASE_KEY,))
+            self.assertTrue(telegram._hold_poll_lease("b"))
 
     def test_scrub_hides_token(self):
         self.assertEqual(telegram.scrub(f"https://api.telegram.org/bot{TOKEN}/getMe failed"),
