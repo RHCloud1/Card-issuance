@@ -491,7 +491,17 @@ class TelegramTests(CryptoTestBase):
         }}]))
         return order_no
 
+    def test_rejoin_is_off_by_default(self):
+        order_no = self.bundle_paid_to(777)
+        fake = FakeTelegram(updates=[self.tap(95, 777, "orders"), self.tap(96, 777, f"rejoin:{order_no}")])
+        self.poll(fake)
+        links, refused = fake.sent()
+        self.assertNotIn("rejoin:", json.dumps(links["reply_markup"]))
+        self.assertIn("暂不提供自助补发", refused["text"])
+        self.assertNotIn("createChatInviteLink", [method for method, _, _ in fake.calls])
+
     def test_rejoin_once_after_leaving(self):
+        self.app.config["TELEGRAM_REISSUE"] = True
         order_no = self.bundle_paid_to(777)
         self.assertEqual(telegram.parse_joins(self.order_row(order_no)["tg_joins"])[0]["chat_id"], CHAT)
         # 我的订单里有补发按钮
@@ -523,6 +533,7 @@ class TelegramTests(CryptoTestBase):
         self.assertNotIn("createChatInviteLink", [method for method, _, _ in fake.calls])
 
     def test_rejoin_refused_when_still_in_group_kicked_or_not_owner(self):
+        self.app.config["TELEGRAM_REISSUE"] = True
         order_no = self.bundle_paid_to(777)
         for status, text in (("member", "你还在群里"), ("administrator", "你还在群里"), ("kicked", "你已被移出")):
             fake = FakeTelegram(updates=[self.tap(100, 777, f"rejoin:{order_no}")], member_status=status)
@@ -637,6 +648,52 @@ class ParityTests(CryptoTestBase):
         self.assertEqual(result["results"], {"ignored": 1, "matched": 1})
         self.assertEqual(self.order_row(order_no)["status"], "fulfilled")
         self.assertEqual(self.rows("SELECT status FROM crypto_transfers WHERE tx_id = 'OTHER'")[0]["status"], "ignored")
+
+    def test_tails_both_ways(self):
+        """10.00 → 10.01 → 9.99 → 10.02 …，和奇偶一起用时也只取本店那一半。"""
+        self.execute("UPDATE products SET currency = 'USDT', price_cents = 1000 WHERE id = ?", (self.product,))
+        self.use_parity("any")
+        self.app.config.update(CRYPTO_AMOUNT_BOTH_WAYS=True, ORDER_MAX_PENDING_PER_IP=10, ORDER_MAX_PENDING_CARDS_PER_IP=10)
+        orders = [self.place_order(self.app.test_client()) for _ in range(4)]  # 测试库存 4 张卡
+        self.assertEqual([self.order_row(o)["crypto_amount"] for o in orders],
+                         [10_000_000, 10_010_000, 9_990_000, 10_020_000])
+        self.execute("DELETE FROM orders")
+        self.execute("UPDATE cards SET status = 'available', order_id = NULL, reserved_until = NULL")
+        self.use_parity("odd")
+        orders = [self.place_order(self.app.test_client()) for _ in range(3)]
+        self.assertEqual([self.order_row(o)["crypto_amount"] for o in orders], [10_010_000, 9_990_000, 10_030_000])
+
+    def test_both_ways_never_goes_below_one_step(self):
+        from app.crypto import _amount_candidates
+
+        gen = _amount_candidates(20_000, 10_000, True)  # 0.02 USDT
+        self.assertEqual([next(gen) for _ in range(5)], [20_000, 30_000, 10_000, 40_000, 50_000])
+
+    def test_short_unpaid_hold_frees_amount_soon_after_expiry(self):
+        from datetime import timedelta
+
+        self.execute("UPDATE products SET currency = 'USDT', price_cents = 1000 WHERE id = ?", (self.product,))
+        self.use_parity("any")
+        self.app.config.update(CRYPTO_LATE_SCAN_MINUTES=20, CRYPTO_UNPAID_HOLD_MINUTES=20)
+        first = self.place_order()
+        self.backdate(first, created_ago=timedelta(minutes=35), expires_ago=timedelta(minutes=15))
+        with self.app.app_context():
+            from app.main import expire_stale_orders
+
+            expire_stale_orders()
+        # 过期 15 分钟：还在迟到窗口里，金额还占着
+        second = self.place_order(self.app.test_client())
+        self.assertEqual(self.order_row(second)["crypto_amount"], 10_010_000)
+        # 过期超过 20 分钟：没付款的不再占着
+        self.backdate(first, created_ago=timedelta(minutes=45), expires_ago=timedelta(minutes=25))
+        third = self.place_order(self.app.test_client())
+        self.assertEqual(self.order_row(third)["crypto_amount"], 10_000_000)
+        # 占用时长短于迟到窗口时按窗口算
+        self.app.config.update(CRYPTO_LATE_SCAN_MINUTES=60, CRYPTO_UNPAID_HOLD_MINUTES=5)
+        with self.app.app_context():
+            from app import crypto
+
+            self.assertEqual(crypto.unpaid_hold(), timedelta(minutes=60))
 
     def test_env_setting(self):
         with patch.dict(os.environ, {"CRYPTO_AMOUNT_PARITY": "Odd"}):

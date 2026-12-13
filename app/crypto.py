@@ -44,15 +44,39 @@ BSC_USDT_CONTRACT = "0x55d398326f99059ff775485246999027b3197955"
 DEFAULT_BSC_RPC = "https://bsc-rpc.publicnode.com"
 # ERC20 Transfer(address,address,uint256) 事件
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
-# 订单过期后仍继续扫描一段时间，用来识别“按时付款但扫描滞后”和“迟到付款”。
-LATE_SCAN_WINDOW = timedelta(hours=6)
-# 一个唯一金额用过之后，要过一段时间才再分给新订单（待支付的订单一直占着）。
-# 否则旧买家的重复付款或迟到付款会和复用同一金额的新订单混淆，把卡发给新买家。
-# 冷却越短，整数金额（不带尾数）越容易拿到，所以分两种：
-# 已付款的订单，重复付款一般发生在付款后不久；
-PAID_SLOT_COOLDOWN = timedelta(days=1)
-# 没付款就过期的订单，过期后还会继续认 LATE_SCAN_WINDOW 的迟到付款，再留足余量。
-UNPAID_SLOT_COOLDOWN = timedelta(days=2)
+# 下面三个时长都可以用环境变量改（分钟），默认值见 main.py 的配置：
+# - CRYPTO_LATE_SCAN_MINUTES：订单过期后仍继续扫描多久，用来识别“按时付款但扫描滞后”和“迟到付款”。
+# - 一个唯一金额用过之后，要过一段时间才再分给新订单（待支付的订单一直占着），
+#   否则旧买家的重复付款或迟到付款会和复用同一金额的新订单混淆，把卡发给新买家。分两种：
+#   CRYPTO_PAID_HOLD_MINUTES：已付款的订单（重复付款一般发生在付款后不久）；
+#   CRYPTO_UNPAID_HOLD_MINUTES：没付款就过期的订单，至少要覆盖迟到扫描窗口（不够时按窗口算）。
+
+
+def _minutes(key: str, default: int) -> timedelta:
+    try:
+        return timedelta(minutes=int(current_app.config.get(key, default)))
+    except RuntimeError:  # 没有应用上下文（单独调用工具函数时）
+        return timedelta(minutes=default)
+
+
+def late_scan_window() -> timedelta:
+    return _minutes("CRYPTO_LATE_SCAN_MINUTES", 360)
+
+
+def paid_hold() -> timedelta:
+    return _minutes("CRYPTO_PAID_HOLD_MINUTES", 1440)
+
+
+def unpaid_hold() -> timedelta:
+    return max(_minutes("CRYPTO_UNPAID_HOLD_MINUTES", 2880), late_scan_window())
+
+
+def amount_both_ways() -> bool:
+    """尾数两头用：10.00、10.01、9.99、10.02、9.98…，同样的名额下买家多付 / 少付的都只有一半。"""
+    try:
+        return bool(current_app.config.get("CRYPTO_AMOUNT_BOTH_WAYS"))
+    except RuntimeError:
+        return False
 
 DEFAULT_CONFIG = {
     "address": "",
@@ -286,8 +310,8 @@ def allocate_amount(
     base_units = int((base / cfg.step_units).to_integral_value(rounding=ROUND_UP)) * cfg.step_units
     base_units = max(base_units, cfg.step_units)
     now = datetime.now(UTC).replace(microsecond=0)
-    paid_since = (now - PAID_SLOT_COOLDOWN).isoformat()
-    unpaid_since = (now - UNPAID_SLOT_COOLDOWN).isoformat()
+    paid_since = (now - paid_hold()).isoformat()
+    unpaid_since = (now - unpaid_hold()).isoformat()
     used = {
         row["crypto_amount"]
         for row in db.execute(
@@ -300,18 +324,30 @@ def allocate_amount(
         )
     }
     parity = current_parity()
+    both_ways = amount_both_ways()
     tried = 0
-    candidate = base_units
     # 和另一家店共用收款地址时只用自己那一半金额（见 CRYPTO_AMOUNT_PARITY），max_slots 只数可用的金额。
-    while tried < cfg.max_slots:
+    for candidate in _amount_candidates(base_units, cfg.step_units, both_ways):
+        if tried >= cfg.max_slots:
+            break
         if amount_parity_ok(candidate, parity):
             tried += 1
             if candidate not in used:
                 return candidate
         elif cfg.step_units % CENT_UNITS:
             raise ValueError("amount_step 不是 0.01 的整数倍时不能按奇偶分金额。")
-        candidate += cfg.step_units
     raise ValueError("当前待支付订单过多，请稍后再试。")
+
+
+def _amount_candidates(base: int, step: int, both_ways: bool):
+    """标价本身，然后往上一档；两头用时再往下一档（不低于一档），如此交替。"""
+    yield base
+    k = 1
+    while True:
+        yield base + k * step
+        if both_ways and base - k * step >= step:
+            yield base - k * step
+        k += 1
 
 
 # ---------------------------------------------------------------- 链上查询
@@ -477,7 +513,7 @@ def _find_order_for_transfer(provider_code: str, transfer: Transfer):
         (provider_code, transfer.to_address, transfer.units, transfer.block_time),
     )
     late_since = (
-        datetime.fromisoformat(transfer.block_time) - LATE_SCAN_WINDOW
+        datetime.fromisoformat(transfer.block_time) - late_scan_window()
     ).isoformat()
     on_time = [o for o in candidates if transfer.block_time < o["expires_at"]]
     late = [
@@ -593,7 +629,7 @@ def scan_provider(provider, *, min_interval: float = 0, fetch=None) -> dict:
     仍在付款期或迟到窗口内的旧订单继续按旧地址对账。
     """
     cfg = parse_config(provider["config_json"], provider["provider_type"])
-    late_since = (datetime.now(UTC) - LATE_SCAN_WINDOW).replace(microsecond=0).isoformat()
+    late_since = (datetime.now(UTC) - late_scan_window()).replace(microsecond=0).isoformat()
     open_addresses = fetch_all(
         """SELECT crypto_address AS address, MIN(created_at) AS t FROM orders
            WHERE payment_provider = ? AND crypto_address != ''
@@ -619,7 +655,7 @@ def scan_provider(provider, *, min_interval: float = 0, fetch=None) -> dict:
 
 
 def has_open_orders(provider_code: str) -> bool:
-    late_since = (datetime.now(UTC) - LATE_SCAN_WINDOW).replace(microsecond=0).isoformat()
+    late_since = (datetime.now(UTC) - late_scan_window()).replace(microsecond=0).isoformat()
     return bool(fetch_one(
         """SELECT 1 FROM orders
            WHERE payment_provider = ?

@@ -12,7 +12,7 @@
 - 在机器人里买：/start 列出入群套餐 → 选付款网络 → 机器人直接下单（订单绑定这个 Telegram 账号，
   不要邮箱和查询密码），发金额、地址和付款页按钮；到账后自动发入群按钮。「我的订单」可重发链接。
 - 进群记录：有人用订单链接进群时（chat_member 更新，链接名是「订单 <订单号>」），记在 orders.tg_joins。
-- 退群补发：买家在「我的订单」里点补发，确认是本人用订单链接进过群、现在已经退出（getChatMember = left），
+- 退群补发（TELEGRAM_REISSUE=1 才开启，默认关）：买家在「我的订单」里点补发，确认是本人用订单链接进过群、现在已经退出（getChatMember = left），
   才给这个群重新生成一条链接；每个群最多补发一次（orders.tg_reissues）。被移出（kicked）的不补发。
   收消息用 getUpdates 长轮询，后台线程跑，数据库租约保证只有一个进程在收。
 """
@@ -676,7 +676,7 @@ def send_orders(user: dict, chat_id, *, opener=None) -> None:
         if order["status"] == "pending":
             send_payment(order, opener=opener)
         elif order["delivered_content"]:
-            send_invites(order, opener=opener, rejoin=True)
+            send_invites(order, opener=opener, rejoin=bool(current_app.config.get("TELEGRAM_REISSUE")))
         else:
             send_message(chat_id, f"订单 {order['order_no']} 已到账，入群链接正在生成，好了会马上发到这里。",
                          opener=opener)
@@ -697,7 +697,10 @@ def handle_callback(query: dict, *, opener=None) -> None:
     elif data == "orders":
         send_orders(user, chat["id"], opener=opener)
     elif data.startswith("rejoin:"):
-        rejoin(user, chat["id"], data[7:], opener=opener)
+        if current_app.config.get("TELEGRAM_REISSUE"):
+            rejoin(user, chat["id"], data[7:], opener=opener)
+        else:
+            send_message(chat["id"], "暂不提供自助补发。退群后需要重新进群的，请联系客服。", opener=opener)
     elif data.startswith("buy:") and data[4:].isdigit():
         choose_payment(chat["id"], int(data[4:]), opener=opener)
     elif data.startswith("pay:"):

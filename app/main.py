@@ -81,6 +81,14 @@ def create_app() -> Flask:
         # 两家店共用同一个 USDT 收款地址时，各用一半的唯一金额（even / odd，按 0.01 USDT 的个数分奇偶），
         # 互不认领对方的入账。只有一家店时保持 any。
         CRYPTO_AMOUNT_PARITY=crypto.normalize_parity(os.getenv("CRYPTO_AMOUNT_PARITY", "any")),
+        # 唯一金额尾数两头用（10.01 / 9.99 交替），见 crypto.allocate_amount。
+        CRYPTO_AMOUNT_BOTH_WAYS=os.getenv("CRYPTO_AMOUNT_BOTH_WAYS", "0").strip().lower() in {"1", "true", "yes"},
+        # 过期后继续认迟到付款的时长、唯一金额用过后的占用时长（分钟），见 crypto.py 开头的说明。
+        CRYPTO_LATE_SCAN_MINUTES=int(os.getenv("CRYPTO_LATE_SCAN_MINUTES", "360") or 360),
+        CRYPTO_PAID_HOLD_MINUTES=int(os.getenv("CRYPTO_PAID_HOLD_MINUTES", "1440") or 1440),
+        CRYPTO_UNPAID_HOLD_MINUTES=int(os.getenv("CRYPTO_UNPAID_HOLD_MINUTES", "2880") or 2880),
+        # 入群订单退群后在机器人里自助补发（每群一次），默认关闭。
+        TELEGRAM_REISSUE=os.getenv("TELEGRAM_REISSUE", "0").strip().lower() in {"1", "true", "yes"},
         # 易支付网关（给 Xboard 等面板用）：EPAY_PID / EPAY_KEY 都设置了才开启，见 app/gateway.py。
         **gateway.load_config(os.environ),
         # 防止匿名访客用未付款订单占光库存：同一邮箱 / 同一 IP 同时待付款的订单数，
@@ -909,8 +917,8 @@ def create_app() -> Flask:
                 ]
                 if changed and crypto.has_open_orders(code):
                     flash(
-                        f"还有未结清的 USDT 订单（待支付或 {int(crypto.LATE_SCAN_WINDOW.total_seconds() // 3600)} "
-                        f"小时内过期），暂不能修改 {', '.join(changed)}。请等这些订单结清后再改。",
+                        f"还有未结清的 USDT 订单（待支付或 {int(crypto.late_scan_window().total_seconds() // 60)} "
+                        f"分钟内过期），暂不能修改 {', '.join(changed)}。请等这些订单结清后再改。",
                         "error",
                     )
                     return render_template("admin/payment_form.html", provider=form_values)
