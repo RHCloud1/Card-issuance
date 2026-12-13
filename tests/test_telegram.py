@@ -619,6 +619,40 @@ class TelegramTests(CryptoTestBase):
             get_db().execute("UPDATE app_state SET value = 'a@1.0' WHERE key = ?", (telegram.POLL_LEASE_KEY,))
             self.assertTrue(telegram._hold_poll_lease("b"))
 
+    def test_network_errors_are_retried(self):
+        fake = FakeTelegram()
+        attempts = []
+
+        def flaky(request, timeout):
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise ConnectionResetError(104, "Connection reset by peer")
+            return fake(request, timeout)
+
+        with self.app.app_context(), patch.object(telegram.time, "sleep", lambda s: None):
+            self.assertEqual(telegram.get_me(opener=flaky)["username"], "join_bot")
+            self.assertEqual(len(attempts), 3)
+            attempts.clear()
+
+            def down(request, timeout):
+                attempts.append(1)
+                raise ConnectionResetError(104, "Connection reset by peer")
+
+            with self.assertRaises(telegram.TelegramError):
+                telegram.get_me(opener=down)
+            self.assertEqual(len(attempts), telegram.NETWORK_ATTEMPTS)
+            # Telegram 明确返回的错误不重试
+            attempts.clear()
+            fail = FakeTelegram(fail=True)
+
+            def counted(request, timeout):
+                attempts.append(1)
+                return fail(request, timeout)
+
+            with self.assertRaises(telegram.TelegramError):
+                telegram.create_invite(CHAT, "x", opener=counted)
+            self.assertEqual(len(attempts), 1)
+
     def test_scrub_hides_token(self):
         self.assertEqual(telegram.scrub(f"https://api.telegram.org/bot{TOKEN}/getMe failed"),
                          "https://api.telegram.org/bot<token>/getMe failed")

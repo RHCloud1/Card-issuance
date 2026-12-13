@@ -37,6 +37,7 @@ from .formatting import format_money
 DELIVERY_TYPES = {"cards": "卡密", "telegram": "Telegram 入群"}
 TOKEN_KEY = "telegram_bot_token"
 API_BASE = "https://api.telegram.org"
+NETWORK_ATTEMPTS = 3
 # 生成链接的租约：同一时间只有一个进程在生成，避免同一订单拿到两条链接。
 DELIVER_LEASE_KEY = "telegram:deliver"
 DELIVER_LEASE_SECONDS = 60
@@ -184,16 +185,22 @@ def call(method: str, params: dict | None = None, *, token: str | None = None, o
         data=json.dumps(params or {}).encode(),
         headers={"Content-Type": "application/json", "User-Agent": "card-issuance/1.0"},
     )
-    try:
-        with (opener or urllib.request.urlopen)(request, timeout=timeout) as response:
-            body = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
+    # 网络层的错误（连接被重置等，有的机房到 Telegram 时有发生）重试两次；Telegram 明确返回的错误不重试。
+    for attempt in range(NETWORK_ATTEMPTS):
         try:
-            body = json.loads(exc.read().decode("utf-8"))
-        except Exception:
-            raise TelegramError(scrub(f"Telegram 返回 HTTP {exc.code}")) from None
-    except Exception as exc:
-        raise TelegramError(scrub(f"连不上 Telegram：{exc}")) from None
+            with (opener or urllib.request.urlopen)(request, timeout=timeout) as response:
+                body = json.loads(response.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            try:
+                body = json.loads(exc.read().decode("utf-8"))
+            except Exception:
+                raise TelegramError(scrub(f"Telegram 返回 HTTP {exc.code}")) from None
+            break
+        except Exception as exc:
+            if attempt == NETWORK_ATTEMPTS - 1:
+                raise TelegramError(scrub(f"连不上 Telegram：{exc}")) from None
+            time.sleep(0.5 * (attempt + 1))
     if not body.get("ok"):
         raise TelegramError(scrub(body.get("description") or "Telegram 返回错误"))
     return body.get("result")
