@@ -309,6 +309,11 @@ def create_app() -> Flask:
     @app.route("/checkout/<order_no>", methods=["GET", "POST"])
     def checkout(order_no: str):
         order = get_site_order_or_404(order_no)
+        claim = request.args.get("k", "")
+        if claim and order["tg_claim"] and secrets.compare_digest(claim, order["tg_claim"]):
+            # 机器人发的付款页地址带领取码，打开就能看本订单（等同于验证过查询密码）
+            authorize_order(order["order_no"])
+            return redirect(url_for("checkout", order_no=order["order_no"]))
         if request.method == "POST":
             query_password = request.form.get("query_password", "").strip()
             if can_reveal_order(order):
@@ -797,6 +802,13 @@ def create_app() -> Flask:
                     else:
                         telegram.set_token(token, me.get("username") or "")
                         flash(f"已保存，机器人 @{me.get('username')}。", "success")
+            elif action == "setup_bot":
+                try:
+                    telegram.setup_bot()
+                except telegram.TelegramError as exc:
+                    flash(f"设置失败：{exc}", "error")
+                else:
+                    flash("已设置机器人的菜单命令和简介。", "success")
             elif action == "clear_token":
                 telegram.clear_token()
                 flash("已删除机器人 token，入群商品暂时不能购买。", "success")
@@ -1473,6 +1485,8 @@ def enforce_order_limits(db, contact: str, ip: str, quantity: int = 1) -> None:
         "SELECT COUNT(*) FROM orders WHERE contact = ? AND status = 'pending'", (contact,)
     ).fetchone()[0]
     if pending_by_contact >= config["ORDER_MAX_PENDING_PER_CONTACT"]:
+        if contact.startswith("tg:"):
+            raise ValueError("你已有未支付的订单，请先完成支付或等待订单过期后再下单。")
         raise ValueError("该邮箱已有未支付的订单，请先完成支付或等待订单过期后再下单。")
     if not ip:
         return
@@ -1505,13 +1519,18 @@ def create_order(
     provider_code: str,
     client_ip: str = "",
     site_id: int | None = None,
+    tg_user_id: str = "",
 ) -> str:
+    """tg_user_id：在机器人里下的入群订单，绑定这个 Telegram 账号，不要邮箱和查询密码
+    （链接由机器人私聊发，网页上凭机器人给的带领取码的地址查看）。"""
     if quantity < 1:
         raise ValueError("购买数量必须大于 0。")
-    if not is_valid_email(contact):
+    if tg_user_id:
+        contact, email, query_password = f"tg:{tg_user_id}", "", ""
+    elif not is_valid_email(contact):
         raise ValueError("请填写有效联系邮箱。")
     # 取卡密码是查看卡密的唯一凭证，必须设置（邮箱未经验证，不能单独作为取卡依据）。
-    if not (6 <= len(query_password or "") <= 20):
+    elif not (6 <= len(query_password or "") <= 20):
         raise ValueError(f"请设置 6-20 位{sites.words()['password']}。")
     if provider_code == "mock" and not current_app.config["ENABLE_MOCK_PAYMENTS"]:
         raise ValueError("模拟支付未启用。")
@@ -1552,6 +1571,8 @@ def create_order(
         enforce_order_limits(db, contact, client_ip, quantity)
 
         is_telegram = product["delivery_type"] == "telegram"
+        if tg_user_id and not is_telegram:
+            raise ValueError("机器人里只能买入群商品。")
         if is_telegram:
             # 一个订单一条只能用一次的邀请链接
             if quantity != 1:
@@ -1595,8 +1616,8 @@ def create_order(
                 (order_no, product_id, product_name, quantity, contact, email,
                  query_password_hash, amount_cents, currency, status, payment_provider,
                  crypto_amount, crypto_address, client_ip, expires_at, created_at, delivery_type, site_id,
-                 tg_claim)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 tg_claim, tg_user_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 order_no,
@@ -1617,6 +1638,7 @@ def create_order(
                 product["delivery_type"],
                 site_id,
                 telegram.new_claim() if is_telegram else "",
+                tg_user_id,
             ),
         )
         order_id = cursor.lastrowid

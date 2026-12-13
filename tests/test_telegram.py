@@ -59,7 +59,8 @@ class FakeTelegram:
             result = {"status": "administrator", "can_invite_users": True} if self.admin else {"status": "member"}
         elif method == "getUpdates":
             result = [update for update in self.updates if update["update_id"] >= params.get("offset", 0)]
-        elif method in {"sendMessage", "revokeChatInviteLink"}:
+        elif method in {"sendMessage", "revokeChatInviteLink", "answerCallbackQuery",
+                        "setMyCommands", "setMyDescription", "setMyShortDescription"}:
             result = {}
         elif method == "createChatInviteLink":
             if self.fail or params["chat_id"] == self.fail_chat:
@@ -367,8 +368,108 @@ class TelegramTests(CryptoTestBase):
         self.poll(fake)
         unknown, plain, hello = fake.sent()
         self.assertIn("没有找到这个订单", unknown["text"])
-        self.assertIn("https://join.example/", plain["text"])
-        self.assertIn("用 Telegram 接收入群链接", hello["text"])
+        self.assertIn("选择要购买的套餐", plain["text"])  # 没带参数的 /start 和随便发的消息都回套餐列表
+        self.assertIn("选择要购买的套餐", hello["text"])
+
+    @staticmethod
+    def tap(update_id, user_id, data):
+        return {"update_id": update_id, "callback_query": {
+            "id": f"cb{update_id}", "from": {"id": user_id, "first_name": "U"}, "data": data,
+            "message": {"message_id": 1, "chat": {"id": user_id, "type": "private"}},
+        }}
+
+    def test_buy_inside_bot(self):
+        with self.app.app_context():
+            get_db().execute("UPDATE products SET description = '永久 VIP' WHERE id = ?", (self.tg_product,))
+        fake = FakeTelegram(updates=[self.start(60, 777)])
+        self.poll(fake)
+        (menu,) = fake.sent()
+        self.assertIn("VIP 群 — 10.00 USDT", menu["text"])
+        self.assertIn("永久 VIP", menu["text"])
+        buttons = [row[0] for row in menu["reply_markup"]["inline_keyboard"]]
+        self.assertEqual(buttons[0]["callback_data"], f"buy:{self.tg_product}")
+        self.assertEqual(buttons[-1]["callback_data"], "orders")
+
+        fake = FakeTelegram(updates=[self.tap(61, 777, f"buy:{self.tg_product}")])
+        self.poll(fake)
+        self.assertIn("answerCallbackQuery", [method for method, _, _ in fake.calls])
+        (choose,) = fake.sent()
+        self.assertEqual(choose["reply_markup"]["inline_keyboard"][0][0],
+                         {"text": "USDT · TRC20", "callback_data": f"pay:{self.tg_product}:usdt_trc20"})
+
+        fake = FakeTelegram(updates=[self.tap(62, 777, f"pay:{self.tg_product}:usdt_trc20"),
+                                     self.tap(63, 777, f"pay:{self.tg_product}:usdt_trc20")])
+        self.poll(fake)
+        orders = self.rows("SELECT * FROM orders WHERE product_id = ?", (self.tg_product,))
+        self.assertEqual(len(orders), 1)  # 重复点不会重复下单
+        order = orders[0]
+        self.assertEqual((order["tg_user_id"], order["contact"], order["query_password_hash"]), ("777", "tg:777", ""))
+        first, second = fake.sent()
+        self.assertEqual(first, second)
+        self.assertEqual((first["chat_id"], first["parse_mode"]), ("777", "HTML"))
+        self.assertIn(f"<code>{crypto.units_to_text(order['crypto_amount'])}</code> USDT", first["text"])
+        self.assertIn(order["crypto_address"], first["text"])
+
+        # 网页付款页：机器人发的带领取码的地址能直接看，到账后的提示也对
+        other = self.app.test_client()
+        page = other.get(f"/checkout/{order['order_no']}?k={order['tg_claim']}", follow_redirects=True).get_data(as_text=True)
+        self.assertIn("已关联 Telegram", page)
+        self.assertNotIn('name="query_password"', page)
+        self.assertEqual(other.get(f"/checkout/{order['order_no']}?k=wrong").status_code, 200)
+
+        self.pay(order["order_no"], "TXBUY")
+        fake = FakeTelegram()
+        self.deliver(fake)
+        (links,) = fake.sent()
+        self.assertEqual(links["chat_id"], "777")
+        self.assertIn("https://t.me/+invite1", links["text"])
+        page = other.get(f"/checkout/{order['order_no']}").get_data(as_text=True)
+        self.assertIn("https://t.me/+invite1", page)
+        stranger = self.app.test_client().get(f"/checkout/{order['order_no']}").get_data(as_text=True)
+        self.assertNotIn("invite1", stranger)
+        self.assertIn("私聊发给你了", stranger)
+
+        # 我的订单：重发链接；别人看不到
+        fake = FakeTelegram(updates=[self.tap(64, 777, "orders"), {"update_id": 65, "message": {
+            "text": "/orders", "from": {"id": 888}, "chat": {"id": 888, "type": "private"}}}])
+        self.poll(fake)
+        mine, theirs = fake.sent()
+        self.assertIn("https://t.me/+invite1", mine["text"])
+        self.assertIn("还没有订单", theirs["text"])
+
+    def test_bot_hides_inactive_products(self):
+        with self.app.app_context():
+            get_db().execute("UPDATE products SET status = 'inactive' WHERE id = ?", (self.tg_product,))
+        fake = FakeTelegram(updates=[self.start(70, 777), self.tap(71, 777, f"pay:{self.tg_product}:usdt_trc20")])
+        self.poll(fake)
+        empty, gone = fake.sent()
+        self.assertIn("暂时没有可购买的套餐", empty["text"])
+        self.assertIn("已下架", gone["text"])
+        self.assertEqual(self.rows("SELECT * FROM orders"), [])
+
+    def test_group_start_points_to_private_chat(self):
+        group = {"id": int(CHAT), "title": "推广群", "type": "supergroup"}
+        fake = FakeTelegram(updates=[
+            {"update_id": 80, "message": {"text": "/start@join_bot", "from": {"id": 5}, "chat": group}},
+            {"update_id": 81, "message": {"text": "/start@other_bot", "from": {"id": 5}, "chat": group}},
+            {"update_id": 82, "message": {"text": "大家好", "from": {"id": 5}, "chat": group}},
+        ])
+        self.poll(fake)
+        (reply,) = fake.sent()
+        self.assertEqual(reply["chat_id"], int(CHAT))
+        self.assertEqual(reply["reply_markup"]["inline_keyboard"][0][0]["url"], "https://t.me/join_bot?start=menu")
+
+    def test_admin_sets_up_bot_commands(self):
+        admin = self.admin_client()
+        fake = FakeTelegram()
+        with patch("urllib.request.urlopen", fake):
+            page = admin.post("/test-admin/telegram", data={
+                "action": "setup_bot", "csrf_token": self.token(admin, "/test-admin/telegram"),
+            }, follow_redirects=True).get_data(as_text=True)
+        self.assertIn("已设置机器人的菜单命令和简介", page)
+        methods = {method: params for method, params, _ in fake.calls}
+        self.assertEqual([c["command"] for c in methods["setMyCommands"]["commands"]], ["start", "orders"])
+        self.assertIn("自助入群", methods["setMyDescription"]["description"])
 
     def test_expired_order_cannot_be_claimed(self):
         order_no = self.order_tg()

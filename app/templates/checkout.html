@@ -33,7 +33,9 @@
                 请在 {{ order.expires_at }} 前完成支付。{{ "" if order.delivery_type == "telegram" else "订单过期后预占卡密会自动释放。" }}
             {% endif %}
         </div>
-        {% if order.delivery_type == "telegram" and reveal_cards and order.tg_claim and tg_bot_username() %}
+        {% if order.delivery_type == "telegram" and order.tg_user_id and tg_bot_username() %}
+            <div class="notice">这个订单已关联 Telegram，到账后机器人 @{{ tg_bot_username() }} 会自动把入群按钮私聊发给你。</div>
+        {% elif order.delivery_type == "telegram" and reveal_cards and order.tg_claim and tg_bot_username() %}
             <div class="notice">
                 想付款后直接在 Telegram 里收到入群按钮？先点下面的按钮，在机器人 @{{ tg_bot_username() }} 里按「开始 / Start」，到账后它会自动发给你。
             </div>
@@ -98,6 +100,8 @@
         {% elif reveal_cards %}
             <h2>卡密</h2>
             <pre class="card-output">{{ order.delivered_content }}</pre>
+        {% elif order.delivery_type == "telegram" and order.tg_user_id and not order.query_password_hash %}
+            <div class="notice">入群链接已经由机器人{% if tg_bot_username() %} @{{ tg_bot_username() }}{% endif %} 私聊发给你了；在机器人里发 /orders 可以重新获取。</div>
         {% else %}
             <div class="notice">该订单设置过{{ words.password }}，请验证密码后查看{{ "入群链接" if order.delivery_type == "telegram" else "卡密" }}。</div>
         {% endif %}
@@ -107,7 +111,7 @@
         <div class="notice error">订单异常：{{ order.error_message or "请联系管理员处理。" }}</div>
     {% endif %}
 
-    {% if not reveal_cards and not gateway_req %}
+    {% if not reveal_cards and not gateway_req and order.query_password_hash %}
         <form class="form" method="post">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <label>

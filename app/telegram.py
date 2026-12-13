@@ -9,12 +9,15 @@
 - 机器人私聊发链接：订单页的按钮打开 t.me/<机器人>?start=<订单领取码>，机器人把这个订单绑定到
   第一个来领取的 Telegram 账号。付款前就可以绑定：到账、链接生成后机器人自动把入群按钮发过去；
   已经有链接的直接发。
+- 在机器人里买：/start 列出入群套餐 → 选付款网络 → 机器人直接下单（订单绑定这个 Telegram 账号，
+  不要邮箱和查询密码），发金额、地址和付款页按钮；到账后自动发入群按钮。「我的订单」可重发链接。
 - 进群记录：有人用订单链接进群时（chat_member 更新，链接名是「订单 <订单号>」），记在 orders.tg_joins。
   收消息用 getUpdates 长轮询，后台线程跑，数据库租约保证只有一个进程在收。
 """
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -27,6 +30,7 @@ import urllib.request
 from flask import current_app
 
 from .db import fetch_all, fetch_one, get_db, utcnow
+from .formatting import format_money
 
 DELIVERY_TYPES = {"cards": "卡密", "telegram": "Telegram 入群"}
 TOKEN_KEY = "telegram_bot_token"
@@ -370,8 +374,10 @@ def deliver_soon(app) -> None:
 # ---------------------------------------------------------------- 机器人收消息
 
 
-def send_message(chat_id, text: str, buttons: list[dict] | None = None, *, opener=None) -> None:
+def send_message(chat_id, text: str, buttons: list[dict] | None = None, *, opener=None, html_text=False) -> None:
     params = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+    if html_text:
+        params["parse_mode"] = "HTML"
     if buttons:
         params["reply_markup"] = {"inline_keyboard": [[button] for button in buttons]}
     call("sendMessage", params, opener=opener)
@@ -388,18 +394,9 @@ def send_invites(order, *, opener=None) -> None:
     send_message(order["tg_user_id"], "\n".join(lines), buttons, opener=opener)
 
 
-def _shop_urls() -> list[str]:
-    rows = fetch_all("SELECT domain FROM sites WHERE kind = 'telegram' AND is_active = 1 ORDER BY id")
-    return [f"https://{row['domain']}/" for row in rows]
-
-
 def handle_start(user: dict, chat_id, payload: str, *, opener=None) -> None:
-    if not payload:
-        text = "你好！在网站上选好套餐下单，在订单页点「用 Telegram 接收入群链接」，付款到账后入群按钮会自动发到这里。"
-        urls = _shop_urls()
-        if urls:
-            text += "\n\n购买入口：" + " ".join(urls)
-        send_message(chat_id, text, opener=opener)
+    if not payload or payload == "menu":
+        send_menu(chat_id, opener=opener)
         return
     order = fetch_one(
         "SELECT * FROM orders WHERE tg_claim = ? AND delivery_type = 'telegram'", (payload[:64],)
@@ -452,9 +449,191 @@ def record_join(update: dict) -> None:
     )
 
 
+# ---------------------------------------------------------------- 机器人里购买
+
+MENU_TEXT = "选择要购买的套餐，付 USDT 后机器人自动发入群链接，进群永久有效："
+BOT_COMMANDS = [
+    {"command": "start", "description": "购买入群套餐"},
+    {"command": "orders", "description": "我的订单 / 重新获取入群链接"},
+]
+BOT_DESCRIPTION = "自助入群：选择套餐 → USDT 付款 → 自动发放专属入群链接，进群永久有效。点下方「开始」。"
+BOT_SHORT_DESCRIPTION = "自助入群：选套餐、付 USDT，自动发专属入群链接。"
+
+
+def setup_bot(*, opener=None) -> None:
+    """设置机器人的菜单命令、简介（打开机器人时看到的介绍）和资料页简介。"""
+    call("setMyCommands", {"commands": BOT_COMMANDS}, opener=opener)
+    call("setMyDescription", {"description": BOT_DESCRIPTION}, opener=opener)
+    call("setMyShortDescription", {"short_description": BOT_SHORT_DESCRIPTION}, opener=opener)
+
+
+def bot_products():
+    return fetch_all(
+        """SELECT p.* FROM products p LEFT JOIN sites s ON s.id = p.site_id
+           WHERE p.delivery_type = 'telegram' AND p.status = 'active' AND p.tg_chat_id != ''
+             AND (p.site_id IS NULL OR s.is_active = 1)
+           ORDER BY p.sort_order ASC, p.id ASC"""
+    )
+
+
+def send_menu(chat_id, *, opener=None) -> None:
+    products = bot_products()
+    if not products:
+        send_message(chat_id, "暂时没有可购买的套餐，请稍后再来。", opener=opener)
+        return
+    lines = [MENU_TEXT, ""]
+    for product in products:
+        lines.append(f"• {product['name']} — {format_money(product['price_cents'], product['currency'])}")
+        if product["description"]:
+            lines.append(f"  {product['description']}")
+    buttons = [{"text": f"{product['name']} · {format_money(product['price_cents'], product['currency'])}",
+                "callback_data": f"buy:{product['id']}"} for product in products]
+    buttons.append({"text": "我的订单", "callback_data": "orders"})
+    send_message(chat_id, "\n".join(lines), buttons, opener=opener)
+
+
+def _payment_providers(product):
+    from . import crypto  # 避免循环导入
+    from .main import provider_accepts
+
+    return [provider for provider in crypto.enabled_crypto_providers()
+            if provider_accepts(provider, product["currency"])]
+
+
+def choose_payment(chat_id, product_id: int, *, opener=None) -> None:
+    product = next((row for row in bot_products() if row["id"] == product_id), None)
+    if not product:
+        send_message(chat_id, "这个套餐已下架，请重新选择。", [{"text": "返回套餐列表", "callback_data": "menu"}],
+                     opener=opener)
+        return
+    providers = _payment_providers(product)
+    if not providers:
+        send_message(chat_id, "暂时没有可用的付款方式，请稍后再试。", opener=opener)
+        return
+    from . import crypto
+
+    text = f"{product['name']}\n价格：{format_money(product['price_cents'], product['currency'])}"
+    if product["description"]:
+        text += f"\n{product['description']}"
+    text += "\n\n选择付款网络（转账时网络必须选对）："
+    buttons = [{"text": f"USDT · {crypto.network(provider['provider_type'])['short']}",
+                "callback_data": f"pay:{product_id}:{provider['code']}"} for provider in providers]
+    buttons.append({"text": "返回套餐列表", "callback_data": "menu"})
+    send_message(chat_id, text, buttons, opener=opener)
+
+
+def checkout_url(order) -> str:
+    from . import sites
+
+    return sites.public_url(order["site_id"], f"/checkout/{order['order_no']}?k={order['tg_claim']}")
+
+
+def send_payment(order, *, opener=None) -> None:
+    from . import crypto
+    from datetime import UTC, datetime
+
+    provider = fetch_one("SELECT * FROM payment_providers WHERE code = ?", (order["payment_provider"],))
+    net = crypto.network(provider["provider_type"]) if provider else {"label": order["payment_provider"]}
+    minutes = max(0, int((datetime.fromisoformat(order["expires_at"]) - datetime.now(UTC)).total_seconds() // 60))
+    amount = crypto.units_to_text(order["crypto_amount"]) if order["crypto_amount"] else ""
+    esc = html.escape
+    text = (
+        f"订单 <code>{esc(order['order_no'])}</code>：{esc(order['product_name'])}\n\n"
+        f"请在 {minutes} 分钟内转账，金额必须<b>精确等于</b>：\n<code>{esc(amount)}</code> USDT\n\n"
+        f"网络：<b>{esc(net['label'])}</b>（选错网络不会到账）\n"
+        f"收款地址（点一下复制）：\n<code>{esc(order['crypto_address'])}</code>\n\n"
+        "到账后我会自动把入群按钮发到这里，不用一直开着付款页。"
+    )
+    buttons = []
+    url = checkout_url(order)
+    if url.startswith("https://"):
+        buttons.append({"text": "打开付款页（二维码）", "url": url})
+    send_message(order["tg_user_id"], text, buttons, opener=opener, html_text=True)
+
+
+def buy(user: dict, chat_id, product_id: int, provider_code: str, *, opener=None) -> None:
+    from .main import create_order
+
+    user_id = str(user["id"])
+    # 同一个人、同一个套餐、同一个网络还有没过期的待付款订单就接着用，不重复占金额
+    order = fetch_one(
+        """SELECT * FROM orders WHERE tg_user_id = ? AND product_id = ? AND payment_provider = ?
+             AND status = 'pending' AND expires_at > ? ORDER BY id DESC LIMIT 1""",
+        (user_id, product_id, provider_code, utcnow()),
+    )
+    if not order:
+        product = next((row for row in bot_products() if row["id"] == product_id), None)
+        if not product:
+            send_message(chat_id, "这个套餐已下架，请重新选择。", [{"text": "返回套餐列表", "callback_data": "menu"}],
+                         opener=opener)
+            return
+        try:
+            order_no = create_order(product_id=product_id, quantity=1, contact="", email="", query_password="",
+                                    provider_code=provider_code, site_id=product["site_id"], tg_user_id=user_id)
+        except ValueError as exc:
+            send_message(chat_id, f"下单失败：{exc}", opener=opener)
+            return
+        order = fetch_one("SELECT * FROM orders WHERE order_no = ?", (order_no,))
+    send_payment(order, opener=opener)
+
+
+def send_orders(user: dict, chat_id, *, opener=None) -> None:
+    orders = fetch_all(
+        """SELECT * FROM orders WHERE tg_user_id = ? AND delivery_type = 'telegram'
+             AND (status = 'fulfilled' OR (status = 'pending' AND expires_at > ?))
+           ORDER BY id DESC LIMIT 5""",
+        (str(user["id"]), utcnow()),
+    )
+    if not orders:
+        send_message(chat_id, "你还没有订单。", [{"text": "去购买", "callback_data": "menu"}], opener=opener)
+        return
+    for order in reversed(orders):
+        if order["status"] == "pending":
+            send_payment(order, opener=opener)
+        elif order["delivered_content"]:
+            send_invites(order, opener=opener)
+        else:
+            send_message(chat_id, f"订单 {order['order_no']} 已到账，入群链接正在生成，好了会马上发到这里。",
+                         opener=opener)
+
+
+def handle_callback(query: dict, *, opener=None) -> None:
+    try:
+        call("answerCallbackQuery", {"callback_query_id": query["id"]}, opener=opener)
+    except TelegramError:
+        pass
+    chat = (query.get("message") or {}).get("chat") or {}
+    if chat.get("type") != "private":
+        return
+    data = query.get("data") or ""
+    user = query["from"]
+    if data == "menu":
+        send_menu(chat["id"], opener=opener)
+    elif data == "orders":
+        send_orders(user, chat["id"], opener=opener)
+    elif data.startswith("buy:") and data[4:].isdigit():
+        choose_payment(chat["id"], int(data[4:]), opener=opener)
+    elif data.startswith("pay:"):
+        _, product_id, provider_code = (data.split(":", 2) + ["", ""])[:3]
+        if product_id.isdigit():
+            buy(user, chat["id"], int(product_id), provider_code, opener=opener)
+
+
+def _command(text: str) -> tuple[str, str]:
+    """「/start@机器人 参数」→ ("/start", "参数")；@ 的不是本机器人时命令为空。"""
+    head, _, rest = text.strip().partition(" ")
+    command, _, mention = head.partition("@")
+    if mention and mention.lower() != get_state(USERNAME_KEY).lower():
+        return "", ""
+    return command.lower(), rest.strip()
+
+
 def handle_update(update: dict, *, opener=None) -> None:
     if update.get("chat_member"):
         record_join(update["chat_member"])
+        return
+    if update.get("callback_query"):
+        handle_callback(update["callback_query"], opener=opener)
         return
     member = update.get("my_chat_member")
     if member:
@@ -466,18 +645,23 @@ def handle_update(update: dict, *, opener=None) -> None:
     if not message:
         return
     chat = message.get("chat") or {}
+    command, payload = _command(message.get("text") or "")
     if chat.get("type") in {"group", "supergroup", "channel"}:
         _remember_chat(chat)
+        if command in {"/start", "/buy"} and get_state(USERNAME_KEY):
+            # 推广群里有人发 /start：引导去私聊（群里不下单，订单要绑定个人账号）
+            send_message(chat["id"], "点下面的按钮私聊我，选择套餐购买：",
+                         [{"text": "购买入群", "url": f"https://t.me/{get_state(USERNAME_KEY)}?start=menu"}],
+                         opener=opener)
         return
     if chat.get("type") != "private" or not message.get("from"):
         return
-    text = (message.get("text") or "").strip()
-    if text.startswith("/start"):
-        command, _, payload = text.partition(" ")
-        if command in {"/start", f"/start@{get_state(USERNAME_KEY)}"}:
-            handle_start(message["from"], chat["id"], payload.strip(), opener=opener)
-            return
-    handle_start(message["from"], chat["id"], "", opener=opener)
+    if command == "/orders":
+        send_orders(message["from"], chat["id"], opener=opener)
+    elif command == "/start":
+        handle_start(message["from"], chat["id"], payload, opener=opener)
+    else:
+        send_menu(chat["id"], opener=opener)
 
 
 def poll_once(*, timeout: int = 0, opener=None) -> int:
@@ -487,7 +671,7 @@ def poll_once(*, timeout: int = 0, opener=None) -> int:
     offset = int(get_state(OFFSET_KEY) or 0)
     updates = call(
         "getUpdates",
-        {"offset": offset, "timeout": timeout, "allowed_updates": ["message", "channel_post", "my_chat_member", "chat_member"]},
+        {"offset": offset, "timeout": timeout, "allowed_updates": ["message", "channel_post", "my_chat_member", "chat_member", "callback_query"]},
         opener=opener, timeout=timeout + 15,
     ) or []
     for update in updates:

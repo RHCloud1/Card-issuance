@@ -37,6 +37,14 @@
         </label>
         <button class="button" type="submit">保存</button>
     </form>
+    {% if bot %}
+        <form method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="action" value="setup_bot">
+            <button class="button secondary" type="submit">设置机器人菜单和简介</button>
+            <small class="muted">菜单命令 /start（购买入群套餐）、/orders（我的订单），以及打开机器人时看到的介绍。</small>
+        </form>
+    {% endif %}
     {% if has_token %}
         <form method="post" onsubmit="return confirm('删除后入群商品将暂时不能购买，确定吗？');">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
