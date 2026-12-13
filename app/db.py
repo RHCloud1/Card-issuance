@@ -77,6 +77,7 @@ COLUMN_MIGRATIONS = [
     ("support_tickets", "site_id", "INTEGER"),
     ("orders", "tg_claim", "TEXT NOT NULL DEFAULT ''"),
     ("orders", "tg_user_id", "TEXT NOT NULL DEFAULT ''"),
+    ("orders", "tg_joins", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 

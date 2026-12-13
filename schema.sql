@@ -100,6 +100,8 @@ CREATE TABLE IF NOT EXISTS orders (
     -- 入群订单：机器人领取码（t.me/<机器人>?start=…）和领取它的 Telegram 用户
     tg_claim TEXT NOT NULL DEFAULT '',
     tg_user_id TEXT NOT NULL DEFAULT '',
+    -- 用这个订单的链接进群的记录，一行一次「时间<TAB>群名<TAB>用户 ID<TAB>名字」
+    tg_joins TEXT NOT NULL DEFAULT '',
     CHECK (quantity >= 1),
     CHECK (amount_cents >= 0),
     CHECK (status IN ('pending', 'fulfilled', 'expired', 'abnormal'))

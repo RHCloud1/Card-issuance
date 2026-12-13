@@ -133,6 +133,7 @@ def create_app() -> Flask:
             "asset_url": asset_url,
             "tg_bot_username": telegram.bot_username,
             "parse_invites": telegram.parse_invites,
+            "parse_tg_joins": telegram.parse_joins,
         }
 
     @app.before_request

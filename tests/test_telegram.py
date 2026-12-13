@@ -308,17 +308,25 @@ class TelegramTests(CryptoTestBase):
         order_no = self.order_tg()
         claim = self.order_row(order_no)["tg_claim"]
         self.assertGreaterEqual(len(claim), 30)
-        # 没付款前领取：提示还没到账，不绑定
-        fake = FakeTelegram(updates=[self.start(10, 777, claim)])
-        self.assertEqual(self.poll(fake), 1)
-        self.assertIn("还没有确认到账", fake.sent()[0]["text"])
-        self.assertEqual(self.order_row(order_no)["tg_user_id"], "")
-
-        self.pay(order_no, "TXBOT")
-        self.deliver(FakeTelegram())
+        # 付款前就能关联：下单的浏览器在付款页能看到按钮，别的浏览器看不到
         page = self.client.get(f"/checkout/{order_no}").get_data(as_text=True)
         self.assertIn(f"https://t.me/join_bot?start={claim}", page)
-        self.assertIn("让机器人私聊发给我", page)
+        self.assertIn("用 Telegram 接收入群链接", page)
+        self.assertNotIn(claim, self.app.test_client().get(f"/checkout/{order_no}").get_data(as_text=True))
+        fake = FakeTelegram(updates=[self.start(10, 777, claim)])
+        self.assertEqual(self.poll(fake), 1)
+        self.assertIn("已关联订单", fake.sent()[0]["text"])
+        self.assertEqual(self.order_row(order_no)["tg_user_id"], "777")
+
+        # 到账、生成链接后机器人自动发过去
+        self.pay(order_no, "TXBOT")
+        fake = FakeTelegram()
+        self.deliver(fake)
+        (auto,) = fake.sent()
+        self.assertEqual(auto["chat_id"], "777")
+        self.assertIn("https://t.me/+invite1", auto["text"])
+        page = self.client.get(f"/checkout/{order_no}").get_data(as_text=True)
+        self.assertIn(f"https://t.me/join_bot?start={claim}", page)
 
         fake = FakeTelegram(updates=[self.start(11, 777, claim), self.start(12, 888, claim), self.start(13, 777, claim)])
         self.assertEqual(self.poll(fake), 3)
@@ -360,7 +368,50 @@ class TelegramTests(CryptoTestBase):
         unknown, plain, hello = fake.sent()
         self.assertIn("没有找到这个订单", unknown["text"])
         self.assertIn("https://join.example/", plain["text"])
-        self.assertIn("让机器人发给我", hello["text"])
+        self.assertIn("用 Telegram 接收入群链接", hello["text"])
+
+    def test_expired_order_cannot_be_claimed(self):
+        order_no = self.order_tg()
+        claim = self.order_row(order_no)["tg_claim"]
+        with self.app.app_context():
+            get_db().execute("UPDATE orders SET status = 'expired' WHERE order_no = ?", (order_no,))
+        fake = FakeTelegram(updates=[self.start(40, 777, claim)])
+        self.poll(fake)
+        self.assertIn("已过期", fake.sent()[0]["text"])
+        self.assertEqual(self.order_row(order_no)["tg_user_id"], "")
+
+    def test_joins_through_order_links_are_recorded(self):
+        order_no = self.order_tg()
+        self.pay(order_no, "TXJ")
+        self.deliver(FakeTelegram())
+        with self.app.app_context():
+            get_db().execute("UPDATE orders SET tg_user_id = '777' WHERE order_no = ?", (order_no,))
+
+        def joined(update_id, user, link_name, old="left"):
+            return {"update_id": update_id, "chat_member": {
+                "chat": {"id": int(CHAT), "title": "VIP 群", "type": "supergroup"},
+                "from": user, "date": 0,
+                "old_chat_member": {"status": old, "user": user},
+                "new_chat_member": {"status": "member", "user": user},
+                "invite_link": {"invite_link": "https://t.me/+invite1", "name": link_name, "member_limit": 1},
+            }}
+
+        buyer = {"id": 777, "first_name": "买家", "username": "buyer"}
+        other = {"id": 999, "first_name": "别人"}
+        fake = FakeTelegram(updates=[
+            joined(50, buyer, f"订单 {order_no}"),
+            joined(51, other, f"订单 {order_no}"),
+            joined(52, other, "群主链接"),            # 不是订单链接
+            joined(53, buyer, f"订单 {order_no}", old="member"),  # 不是新进群
+        ])
+        self.poll(fake)
+        self.assertEqual(fake.sent(), [])
+        joins = telegram.parse_joins(self.order_row(order_no)["tg_joins"])
+        self.assertEqual([(j["chat"], j["user_id"], j["name"]) for j in joins],
+                         [("VIP 群", "777", "买家 @buyer"), ("VIP 群", "999", "别人")])
+        page = self.admin_client().get("/test-admin/orders").get_data(as_text=True)
+        self.assertIn("已绑定 Telegram 777", page)
+        self.assertIn("进群：VIP 群 · 别人（999） 不是领取人", page)
 
     def test_bot_remembers_its_groups(self):
         group = {"id": int(CHAT), "title": "VIP 群", "type": "supergroup"}

@@ -27,6 +27,12 @@
                     {% if order.delivery_type == "telegram" and order.status == "fulfilled" %}
                         <br><small class="muted">{{ "已发入群链接" if order.delivered_content else "待生成入群链接" }}</small>
                     {% endif %}
+                    {% if order.delivery_type == "telegram" and order.tg_user_id %}
+                        <br><small class="muted">已绑定 Telegram {{ order.tg_user_id }}</small>
+                    {% endif %}
+                    {% for join in parse_tg_joins(order.tg_joins) %}
+                        <br><small class="{{ 'error-text' if order.tg_user_id and join.user_id != order.tg_user_id else 'muted' }}">进群：{{ join.chat }} · {{ join.name }}（{{ join.user_id }}）{% if order.tg_user_id and join.user_id != order.tg_user_id %} 不是领取人{% endif %}</small>
+                    {% endfor %}
                     {% if order.error_message %}<br><small class="muted">{{ order.error_message }}</small>{% endif %}
                 </td>
                 <td>{{ order.created_at }}</td>

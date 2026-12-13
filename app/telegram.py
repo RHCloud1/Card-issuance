@@ -7,7 +7,9 @@
 - 生成链接要访问 Telegram，不在数据库写锁里做：发货时订单先记为已付款（fulfilled，链接为空），
   付款后立即在后台线程里生成一次，之后扫描线程每轮重试还没拿到链接的订单。
 - 机器人私聊发链接：订单页的按钮打开 t.me/<机器人>?start=<订单领取码>，机器人把这个订单绑定到
-  第一个来领取的 Telegram 账号，把链接私聊发过去（还没生成好的，生成后自动发）。
+  第一个来领取的 Telegram 账号。付款前就可以绑定：到账、链接生成后机器人自动把入群按钮发过去；
+  已经有链接的直接发。
+- 进群记录：有人用订单链接进群时（chat_member 更新，链接名是「订单 <订单号>」），记在 orders.tg_joins。
   收消息用 getUpdates 长轮询，后台线程跑，数据库租约保证只有一个进程在收。
 """
 
@@ -81,6 +83,16 @@ def new_claim() -> str:
     return secrets.token_urlsafe(24)
 
 
+def parse_joins(content: str) -> list[dict]:
+    """orders.tg_joins → [{at, chat, user_id, name}]，一行一次进群。"""
+    joins = []
+    for line in (content or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) == 4:
+            joins.append(dict(zip(("at", "chat", "user_id", "name"), parts)))
+    return joins
+
+
 def parse_invites(content: str) -> list[dict]:
     """发货内容 → [{title, url}]；旧订单只有一行链接，没有群名。"""
     invites = []
@@ -134,7 +146,7 @@ def clear_token() -> None:
 
 
 def bot_username() -> str:
-    """订单页的「让机器人发给我」按钮用；没有 token 或还不知道用户名时返回空。"""
+    """订单页的「用 Telegram 接收入群链接」按钮用；没有 token 或还不知道用户名时返回空。"""
     return get_state(USERNAME_KEY) if get_token() else ""
 
 
@@ -383,7 +395,7 @@ def _shop_urls() -> list[str]:
 
 def handle_start(user: dict, chat_id, payload: str, *, opener=None) -> None:
     if not payload:
-        text = "你好！在网站上选好套餐付款，然后在订单页点「让机器人发给我」，入群链接会自动发到这里。"
+        text = "你好！在网站上选好套餐下单，在订单页点「用 Telegram 接收入群链接」，付款到账后入群按钮会自动发到这里。"
         urls = _shop_urls()
         if urls:
             text += "\n\n购买入口：" + " ".join(urls)
@@ -393,10 +405,10 @@ def handle_start(user: dict, chat_id, payload: str, *, opener=None) -> None:
         "SELECT * FROM orders WHERE tg_claim = ? AND delivery_type = 'telegram'", (payload[:64],)
     )
     if not order:
-        send_message(chat_id, "没有找到这个订单。请回到网站订单页，重新点「让机器人发给我」。", opener=opener)
+        send_message(chat_id, "没有找到这个订单。请回到网站订单页，重新点「用 Telegram 接收入群链接」。", opener=opener)
         return
-    if order["status"] != "fulfilled":
-        send_message(chat_id, f"订单 {order['order_no']} 还没有确认到账。付款到账后再点一次订单页的按钮。",
+    if order["status"] not in {"pending", "fulfilled"}:
+        send_message(chat_id, f"订单 {order['order_no']} 已过期或状态异常，请回到网站查看订单，或重新下单。",
                      opener=opener)
         return
     # 先绑定再看链接，和生成链接那边的顺序相反，两边并发时至少有一边会发出去。
@@ -409,7 +421,10 @@ def handle_start(user: dict, chat_id, payload: str, *, opener=None) -> None:
         send_message(chat_id, f"订单 {order['order_no']} 已经由另一个 Telegram 账号领取过了。"
                      "如果不是你本人操作，请在网站提交售后工单并附上订单号。", opener=opener)
         return
-    if order["delivered_content"]:
+    if order["status"] == "pending":
+        send_message(chat_id, f"已关联订单 {order['order_no']}（{order['product_name']}）。\n"
+                     "请在网页上完成付款，到账后我会自动把入群按钮发到这里，不用一直开着网页。", opener=opener)
+    elif order["delivered_content"]:
         send_invites(order, opener=opener)
     else:
         send_message(chat_id, f"订单 {order['order_no']} 已到账，入群链接正在生成，好了会马上发到这里。",
@@ -417,7 +432,30 @@ def handle_start(user: dict, chat_id, payload: str, *, opener=None) -> None:
         deliver_soon(current_app._get_current_object())
 
 
+def record_join(update: dict) -> None:
+    """有人通过订单的一次性链接进群：记下是谁、进了哪个群。"""
+    name = ((update.get("invite_link") or {}).get("name") or "")
+    new, old = update.get("new_chat_member") or {}, update.get("old_chat_member") or {}
+    if not name.startswith("订单 ") or new.get("status") not in {"member", "restricted"} \
+            or old.get("status") not in {"left", "kicked"}:
+        return
+    user = new.get("user") or {}
+    display = " ".join(filter(None, [user.get("first_name"), user.get("last_name")]))
+    if user.get("username"):
+        display += f" @{user['username']}"
+    title = (update.get("chat") or {}).get("title") or ""
+    line = "\t".join(" ".join(str(part).split()) for part in (utcnow(), title, user.get("id", ""), display))
+    get_db().execute(
+        """UPDATE orders SET tg_joins = CASE WHEN tg_joins = '' THEN ? ELSE tg_joins || char(10) || ? END
+           WHERE order_no = ? AND delivery_type = 'telegram'""",
+        (line, line, name[3:].strip()),
+    )
+
+
 def handle_update(update: dict, *, opener=None) -> None:
+    if update.get("chat_member"):
+        record_join(update["chat_member"])
+        return
     member = update.get("my_chat_member")
     if member:
         status = (member.get("new_chat_member") or {}).get("status")
@@ -449,7 +487,7 @@ def poll_once(*, timeout: int = 0, opener=None) -> int:
     offset = int(get_state(OFFSET_KEY) or 0)
     updates = call(
         "getUpdates",
-        {"offset": offset, "timeout": timeout, "allowed_updates": ["message", "channel_post", "my_chat_member"]},
+        {"offset": offset, "timeout": timeout, "allowed_updates": ["message", "channel_post", "my_chat_member", "chat_member"]},
         opener=opener, timeout=timeout + 15,
     ) or []
     for update in updates:

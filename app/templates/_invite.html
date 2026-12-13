@@ -9,18 +9,18 @@
     <pre class="card-output">{% for invite in invites %}{% if invite.title %}{{ invite.title }}：{% endif %}{{ invite.url }}
 {% endfor %}</pre>
     {% if bot_username and order.tg_claim %}
-        <a class="button secondary" href="https://t.me/{{ bot_username }}?start={{ order.tg_claim }}" target="_blank" rel="noopener noreferrer">让机器人私聊发给我</a>
+        <a class="button secondary" href="https://t.me/{{ bot_username }}?start={{ order.tg_claim }}" target="_blank" rel="noopener noreferrer">用 Telegram 接收入群链接</a>
     {% endif %}
     <ul class="crypto-tips">
         <li>每条链接<strong>只能使用一次</strong>，请用你自己的 Telegram 账号打开，不要转发给别人；别人用过后你就进不去了。</li>
-        {% if bot_username and order.tg_claim %}<li>点「让机器人私聊发给我」，机器人 @{{ bot_username }} 会把链接发到你的 Telegram，以后在聊天记录里就能找到。</li>{% endif %}
+        {% if bot_username and order.tg_claim %}<li>点「用 Telegram 接收入群链接」，机器人 @{{ bot_username }} 会把链接发到你的 Telegram，以后在聊天记录里就能找到。</li>{% endif %}
         <li>进群后就是正式成员，永久有效。打不开时先确认 Telegram 能正常连接，再点上面的按钮。</li>
         <li>链接被别人抢先用了或者有其他问题，请提交售后工单并附上订单号。</li>
     </ul>
 {% else %}
     <div class="notice" id="invitePending">付款成功，正在生成你的专属入群链接，一般几秒钟，页面会自动刷新…</div>
     {% if bot_username and order.tg_claim %}
-        <a class="button secondary" href="https://t.me/{{ bot_username }}?start={{ order.tg_claim }}" target="_blank" rel="noopener noreferrer">让机器人私聊发给我</a>
+        <a class="button secondary" href="https://t.me/{{ bot_username }}?start={{ order.tg_claim }}" target="_blank" rel="noopener noreferrer">用 Telegram 接收入群链接</a>
     {% endif %}
     {% if order.error_message %}<p class="muted">{{ order.error_message }}</p>{% endif %}
 {% endif %}

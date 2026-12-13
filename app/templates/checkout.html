@@ -33,6 +33,12 @@
                 请在 {{ order.expires_at }} 前完成支付。{{ "" if order.delivery_type == "telegram" else "订单过期后预占卡密会自动释放。" }}
             {% endif %}
         </div>
+        {% if order.delivery_type == "telegram" and reveal_cards and order.tg_claim and tg_bot_username() %}
+            <div class="notice">
+                想付款后直接在 Telegram 里收到入群按钮？先点下面的按钮，在机器人 @{{ tg_bot_username() }} 里按「开始 / Start」，到账后它会自动发给你。
+            </div>
+            <a class="button secondary" href="https://t.me/{{ tg_bot_username() }}?start={{ order.tg_claim }}" target="_blank" rel="noopener noreferrer">用 Telegram 接收入群链接</a>
+        {% endif %}
         {% if mock_payment_available %}
             <form method="post" action="{{ url_for('mock_payment_succeed', order_no=order.order_no) }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
