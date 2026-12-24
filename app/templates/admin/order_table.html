@@ -1,3 +1,4 @@
+{% set status_names = {"pending": "待付款", "fulfilled": "已完成", "expired": "已过期", "abnormal": "异常"} %}
 <table>
     <thead>
         <tr>
@@ -23,7 +24,7 @@
                     {% if order.crypto_amount %}<br><small class="muted">{{ order.crypto_amount|usdt }} USDT</small>{% endif %}
                 </td>
                 <td>
-                    {{ order.status }}
+                    {{ status_names.get(order.status, order.status) }}
                     {% if order.delivery_type == "telegram" and order.status == "fulfilled" %}
                         <br><small class="muted">{{ "已发入群链接" if order.delivered_content else "待生成入群链接" }}</small>
                     {% endif %}
@@ -52,6 +53,17 @@
                                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 <input type="text" name="reference" placeholder="收款凭证/交易号" value="{{ order.payment_trade_no }}" required>
                                 <button class="link-button" type="submit">确认收款并发卡</button>
+                            </form>
+                        {% endif %}
+                        {% if order.status == "pending" %}
+                            <form method="post" action="{{ url_for('admin_order_close', order_no=order.order_no) }}" onsubmit="return confirm('关闭这张待付款订单？买家将不能再付款，库存立即释放。');">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="link-button danger" type="submit">关闭订单</button>
+                            </form>
+                        {% elif order.status == "expired" and not order.paid_at and not order.payment_trade_no %}
+                            <form method="post" action="{{ url_for('admin_order_delete', order_no=order.order_no) }}" onsubmit="return confirm('删除这张没有付款的订单？删除后不能恢复。');">
+                                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                <button class="link-button danger" type="submit">删除</button>
                             </form>
                         {% endif %}
                     </td>

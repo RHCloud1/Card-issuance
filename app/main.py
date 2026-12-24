@@ -7,6 +7,7 @@ import re
 import secrets
 import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -1041,6 +1042,28 @@ def create_app() -> Flask:
                 flash(f"入账已记录到订单 {order_no}，但未能发卡（可能库存不足），请查看订单。", "error")
         return redirect(url_for("admin_crypto_transfers"))
 
+    @app.post(f"{admin_path}/orders/<order_no>/close")
+    @login_required
+    def admin_order_close(order_no: str):
+        try:
+            close_order(order_no)
+        except ValueError as exc:
+            flash(str(exc), "error")
+        else:
+            flash(f"订单 {order_no} 已关闭，库存已释放。", "success")
+        return redirect(url_for("admin_orders"))
+
+    @app.post(f"{admin_path}/orders/<order_no>/delete")
+    @login_required
+    def admin_order_delete(order_no: str):
+        try:
+            delete_unpaid_order(order_no)
+        except ValueError as exc:
+            flash(str(exc), "error")
+        else:
+            flash(f"订单 {order_no} 已删除。", "success")
+        return redirect(url_for("admin_orders"))
+
     @app.post(f"{admin_path}/orders/<order_no>/confirm-paid")
     @login_required
     def admin_order_confirm_paid(order_no: str):
@@ -1268,6 +1291,66 @@ def expire_stale_orders() -> None:
             raise
         current_app.logger.warning("Order expiration deferred because the database is busy.")
     except Exception:
+        if db.in_transaction:
+            db.rollback()
+        raise
+
+
+def close_order(order_no: str) -> None:
+    """管理员关闭待付款订单：等同于现在就过期。
+
+    关闭前已经付出的钱照常发卡；关闭后才到账的仍会被扫描到，记为异常等管理员处理。
+    """
+    db = get_db()
+    with immediate_transaction(db):
+        order = get_order_or_404(order_no)
+        if order["status"] != "pending":
+            raise ValueError("只能关闭待付款的订单。")
+        now = utcnow()
+        db.execute(
+            "UPDATE orders SET status = 'expired', expires_at = MIN(expires_at, ?), error_message = ? WHERE id = ?",
+            (now, "订单已被管理员关闭。", order["id"]),
+        )
+        release_reserved_cards(db, order["id"], now)
+
+
+def delete_unpaid_order(order_no: str) -> None:
+    """删除从没付过款的过期订单。有任何收款记录，或迟到付款还可能到账时都不允许。"""
+    db = get_db()
+    with immediate_transaction(db):
+        order = get_order_or_404(order_no)
+        if order["status"] != "expired" or order["paid_at"] or order["payment_trade_no"]:
+            raise ValueError("只能删除已过期且没有付款的订单。")
+        if db.execute(
+            """SELECT 1 FROM payment_events WHERE order_no = ?
+               UNION ALL SELECT 1 FROM crypto_transfers WHERE order_no = ? LIMIT 1""",
+            (order["order_no"], order["order_no"]),
+        ).fetchone():
+            raise ValueError("这张订单有收款记录，不能删除。")
+        # 金额还在预留期：删掉会让别的订单用上同一个金额，迟到的付款就分不清是谁的。
+        keep_until = datetime.fromisoformat(order["expires_at"]) + crypto.unpaid_hold()
+        if order["crypto_amount"] and datetime.now(UTC) < keep_until:
+            minutes = int((keep_until - datetime.now(UTC)).total_seconds() // 60) + 1
+            raise ValueError(f"订单刚过期，迟到的付款还可能到账，请 {minutes} 分钟后再删除。")
+        release_reserved_cards(db, order["id"], utcnow())
+        db.execute("DELETE FROM orders WHERE id = ?", (order["id"],))
+
+
+def release_reserved_cards(db, order_id: int, now: str) -> None:
+    db.execute(
+        """UPDATE cards SET status = 'available', order_id = NULL, reserved_until = NULL, updated_at = ?
+           WHERE status = 'reserved' AND order_id = ?""",
+        (now, order_id),
+    )
+
+
+@contextmanager
+def immediate_transaction(db):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        db.commit()
+    except BaseException:
         if db.in_transaction:
             db.rollback()
         raise

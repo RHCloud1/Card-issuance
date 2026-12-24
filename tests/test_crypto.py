@@ -431,6 +431,87 @@ class CryptoPaymentTests(CryptoTestBase):
         self.assertIn("fingerprint=next", seen_urls[1])
 
 
+class AdminOrderCleanupTests(CryptoTestBase):
+    """后台关闭待付款订单、删除没付过款的过期订单。"""
+
+    def act(self, order_no, action):
+        admin = self.admin_client()
+        return admin.post(f"/test-admin/orders/{order_no}/{action}", data={
+            "csrf_token": self.token(admin, "/test-admin/orders"),
+        }, follow_redirects=True).get_data(as_text=True)
+
+    def reserved(self):
+        return len(self.rows("SELECT 1 FROM cards WHERE status = 'reserved'"))
+
+    def test_closing_a_pending_order_expires_it_and_frees_the_stock(self):
+        order_no = self.place_order()
+        self.assertEqual(self.reserved(), 1)
+        self.assertIn("已关闭", self.act(order_no, "close"))
+        order = self.order_row(order_no)
+        self.assertEqual((order["status"], order["error_message"]), ("expired", "订单已被管理员关闭。"))
+        self.assertLessEqual(order["expires_at"], datetime.now(UTC).isoformat())
+        self.assertEqual(self.reserved(), 0)
+        self.assertIn("只能关闭待付款的订单", self.act(order_no, "close"))
+
+    def test_money_sent_before_closing_still_delivers(self):
+        order_no = self.place_order()
+        self.backdate(order_no, created_ago=timedelta(minutes=5), expires_ago=timedelta(minutes=-10))
+        units = self.order_row(order_no)["crypto_amount"]
+        paid = datetime.now(UTC) - timedelta(minutes=2)
+        self.act(order_no, "close")
+        self.scan(self.transfer(units, when=iso(paid)))
+        self.assertEqual(self.order_row(order_no)["status"], "fulfilled")
+
+    def test_money_sent_after_closing_is_kept_for_the_admin(self):
+        order_no = self.place_order()
+        self.backdate(order_no, created_ago=timedelta(minutes=5), expires_ago=timedelta(minutes=-10))
+        units = self.order_row(order_no)["crypto_amount"]
+        self.act(order_no, "close")
+        self.scan(self.transfer(units, when=iso(datetime.now(UTC) + timedelta(seconds=5))))
+        self.assertEqual(self.order_row(order_no)["status"], "abnormal")
+        self.assertIn("只能删除", self.act(order_no, "delete"))
+        self.assertEqual(self.order_row(order_no)["status"], "abnormal")
+
+    def test_deleting_waits_until_late_payments_are_over(self):
+        order_no = self.place_order()
+        self.assertIn("只能删除", self.act(order_no, "delete"))
+        self.act(order_no, "close")
+        self.assertIn("分钟后再删除", self.act(order_no, "delete"))
+        self.assertEqual(self.order_row(order_no)["status"], "expired")
+        self.backdate(order_no, created_ago=timedelta(days=5), expires_ago=timedelta(days=4))
+        self.assertIn("已删除", self.act(order_no, "delete"))
+        self.assertEqual(self.rows("SELECT * FROM orders"), [])
+        self.assertEqual(self.reserved(), 0)
+
+    def test_orders_with_a_payment_are_never_deleted(self):
+        paid = self.place_order()
+        self.scan(self.transfer(self.order_row(paid)["crypto_amount"]))
+        self.assertIn("只能删除", self.act(paid, "delete"))
+        self.assertIn("只能关闭", self.act(paid, "close"))
+        self.assertEqual(self.order_row(paid)["status"], "fulfilled")
+        linked = self.place_order(self.app.test_client())
+        self.backdate(linked, created_ago=timedelta(days=5), expires_ago=timedelta(days=4))
+        self.execute("UPDATE orders SET status = 'expired' WHERE order_no = ?", (linked,))
+        self.execute("UPDATE crypto_transfers SET order_no = ?", (linked,))
+        self.assertIn("有收款记录", self.act(linked, "delete"))
+        self.assertEqual(self.order_row(linked)["status"], "expired")
+
+    def test_buttons_match_the_status_and_need_a_login(self):
+        order_no = self.place_order()
+        page = self.admin_client().get("/test-admin/orders").get_data(as_text=True)
+        self.assertIn("待付款", page)
+        self.assertIn(f"/orders/{order_no}/close", page)
+        self.assertNotIn(f"/orders/{order_no}/delete", page)
+        self.act(order_no, "close")
+        page = self.admin_client().get("/test-admin/orders").get_data(as_text=True)
+        self.assertIn("已过期", page)
+        self.assertIn(f"/orders/{order_no}/delete", page)
+        self.assertNotIn(f"/orders/{order_no}/close", page)
+        visitor = self.app.test_client()
+        visitor.post(f"/test-admin/orders/{order_no}/delete", data={"csrf_token": self.token(visitor, "/order-query")})
+        self.assertEqual(self.order_row(order_no)["status"], "expired")
+
+
 class CurrencyAndLoginTests(CryptoTestBase):
     """复用上面的环境（已启用 USDT 通道、有一个人民币商品）。"""
 
