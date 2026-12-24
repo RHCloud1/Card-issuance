@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime
+from datetime import UTC, datetime
 
 from flask import current_app, jsonify, request, url_for
 from itsdangerous import BadSignature, URLSafeSerializer
@@ -69,7 +69,8 @@ def _order(order) -> dict:
         "product_name": order["product_name"],
         "amount": format_money(order["amount_cents"], order["currency"]),
         "status": order["status"],
-        "expires_at": int(datetime.fromisoformat(order["expires_at"]).timestamp()),
+        # 剩余秒数而不是到期时间：手机的时钟可能不准
+        "seconds_left": max(0, int((datetime.fromisoformat(order["expires_at"]) - datetime.now(UTC)).total_seconds())),
     }
     if order["status"] == "pending":
         data["pay"] = _pay(order)

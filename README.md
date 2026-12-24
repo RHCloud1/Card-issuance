@@ -498,7 +498,7 @@ https://你的域名/my-panel-2026/login
 `/api/app/*`（代码在 `app/api.py`）让客户端 App 直接列商品、下单、显示收款地址、取卡密，不用打开网页。只在默认站点上提供，只卖发卡密的商品，每单 1 件。
 - `GET /api/app/products`：在售商品、价格文字、每个商品能用的付款方式
 - `POST /api/app/orders`：表单 `product_id`、`contact`（邮箱）、`query_password`（6-20 位）、`payment_provider`，返回付款信息和查看凭证 `token`
-- `GET /api/app/orders/<订单号>`：请求头 `X-Order-Token` 带凭证，返回状态，付款成功后带卡密
+- `GET /api/app/orders/<订单号>`：请求头 `X-Order-Token` 带凭证，返回状态和剩余付款秒数 `seconds_left`，付款成功后带卡密
 
 下单限额、唯一金额、到账匹配和网页完全一样，邮箱 + 取卡密码也能在网页上查到这张订单。价格、币种、付款方式都由接口下发，后台改了不用更新 App；没有任何通道收这个币种时，商品的 `methods` 为空，和网页一样买不了。
 

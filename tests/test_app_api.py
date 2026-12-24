@@ -90,6 +90,7 @@ class AppApiTests(CryptoTestBase):
         stored = self.order_row(created["order_no"])
         self.assertEqual((created["status"], stored["contact"]), ("pending", "buyer@example.com"))
         self.assertNotIn("codes", created)
+        self.assertTrue(0 < created["seconds_left"] <= self.app.config["ORDER_EXPIRE_MINUTES"] * 60)
         self.assertEqual(created["pay"], {
             "type": "usdt", "network": "TRC20", "network_name": crypto.network(crypto.PROVIDER_TYPE)["label"],
             "address": SHOP_ADDRESS, "amount": crypto.units_to_text(stored["crypto_amount"]),
