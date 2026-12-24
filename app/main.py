@@ -25,7 +25,7 @@ from flask import (
     url_for,
 )
 
-from . import crypto
+from . import api, crypto
 from .db import close_db, fetch_all, fetch_one, get_db, init_db, is_database_busy, utcnow
 from . import gateway
 from . import sites
@@ -168,8 +168,8 @@ def create_app() -> Flask:
 
     @app.before_request
     def protect_forms():
-        # 易支付下单请求由面板签名，不带本站的 CSRF 令牌。
-        exempt = {"payment_notify_placeholder", "epay_submit"}
+        # 易支付下单请求由面板签名，App 接口不用 Cookie，都不带本站的 CSRF 令牌。
+        exempt = {"payment_notify_placeholder", "epay_submit", "app_create_order"}
         if request.method == "POST" and request.endpoint not in exempt:
             require_csrf()
 
@@ -1139,6 +1139,7 @@ def create_app() -> Flask:
         return send_from_directory(app.static_folder, sites.icon_path("favicon.ico"), max_age=3600)
 
     gateway.register(app)
+    api.register(app)
     crypto.start_background_watcher(app, app.config["CRYPTO_WATCH_INTERVAL"])
     if app.config["CRYPTO_WATCH_INTERVAL"] > 0:
         # 机器人收消息（私聊发链接、记录所在的群）也是后台任务，和扫描线程一起开关

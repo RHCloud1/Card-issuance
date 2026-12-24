@@ -36,8 +36,10 @@ KINDS = {
     },
 }
 
-# 只在默认站点上提供的接口（面板付款网关）
-DEFAULT_SITE_ONLY = {"epay_submit", "epay_gateway", "epay_gateway_pay"}
+# 只在默认站点上提供的接口（面板付款网关、客户端 App 的购买接口）
+DEFAULT_SITE_ONLY = {
+    "epay_submit", "epay_gateway", "epay_gateway_pay", "app_products", "app_create_order", "app_order",
+}
 
 _HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 
