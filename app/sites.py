@@ -111,6 +111,24 @@ def words() -> dict:
     return KINDS[current_site()["kind"]]
 
 
+def parse_guide_urls(value: str | None) -> dict[str, str]:
+    """GUIDE_LINK_URLS：逗号分隔的「域名=网址」，默认站点写 default。格式不对的条目忽略。"""
+    urls = {}
+    for item in (value or "").split(","):
+        host, _, url = item.strip().partition("=")
+        host, url = normalize_host(host), url.strip()
+        if host and url.startswith(("https://", "http://")):
+            urls[host] = url
+    return urls
+
+
+def guide_link() -> dict | None:
+    """首页的教程链接。站点没有单独配网址就不显示，不能退回默认站点的网址（会把两个站关联起来）。"""
+    text = current_app.config.get("GUIDE_LINK_TEXT", "")
+    url = current_app.config.get("GUIDE_LINK_URLS", {}).get(current_site()["domain"] or "default")
+    return {"text": text, "url": url} if text and url else None
+
+
 def theme_color() -> str:
     return THEMES[current_site()["theme"]][1]
 

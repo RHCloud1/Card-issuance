@@ -77,6 +77,9 @@ def create_app() -> Flask:
         SITE_THEME=sites.normalize_theme(os.getenv("SITE_THEME", "")),
         # 默认站点的用语：cards = 卖卡密；telegram = 自助入群，前台的“卡密 / 取卡密码”改叫“入群链接 / 查询密码”。
         SITE_KIND=sites.normalize_kind(os.getenv("SITE_KIND", "cards")),
+        # 首页的教程链接（可选）：文字，以及每个站点各自的网址，见 sites.parse_guide_urls。
+        GUIDE_LINK_TEXT=os.getenv("GUIDE_LINK_TEXT", "").strip(),
+        GUIDE_LINK_URLS=sites.parse_guide_urls(os.getenv("GUIDE_LINK_URLS", "")),
         # 后台专用域名（多前端时用，见 app/sites.py）：设置后后台只在这个域名上开放，这个域名上也只有后台。
         ADMIN_HOST=sites.normalize_host(os.getenv("ADMIN_HOST", "")),
         # 两家店共用同一个 USDT 收款地址时，各用一半的唯一金额（even / odd，按 0.01 USDT 的个数分奇偶），
@@ -137,6 +140,7 @@ def create_app() -> Flask:
             "site_theme_color": sites.theme_color(),
             "icon_path": sites.icon_path,
             "words": sites.words(),
+            "guide_link": sites.guide_link,
             "site_label": sites.site_label,
             "public_url": sites.public_url,
             "asset_url": asset_url,

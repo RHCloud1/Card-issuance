@@ -534,6 +534,10 @@ App 通过别的反向代理访问时，要让本站拿到买家真实 IP，否�
 - `SITE_THEME=nightfall`：夜幕紫配色（深色模式偏影院感）和电影票 + 播放键图标；图标文件在 `app/static/sites/nightfall/`，其中 `avatar-640.png` 可以直接当 Telegram 机器人头像，`logo.svg` 是原稿。新加主题：在 `style.css` 里加一组 `:root[data-site="名字"]` 变量，在 `app/static/sites/名字/` 放同名图标文件，再登记到 `main.py` 的 `SITE_THEMES`。
 - `SITE_KIND=telegram`：自助入群站，前台标题和“卡密 / 取卡密码”改叫“自助入群 / 入群链接 / 查询密码”。
 
+### 首页教程链接
+
+`GUIDE_LINK_TEXT` 是首页说明文字下面那行链接的文字，`GUIDE_LINK_URLS` 是网址，每个站点一个：`default=https://example.com/guide,join.example.com=https://example.net/guide`。站点没写网址就不显示，不会用默认站点的。
+
 ### 两家店共用一个收款地址
 
 两个独立部署的店（比如一个卖卡密、一个卖入群）用同一个 USDT 地址时，两边都按金额认领入账，同时有相同金额的待付订单就可能认错。设置 `CRYPTO_AMOUNT_PARITY`：一家 `even`、一家 `odd`，各自只生成偶数分 / 奇数分的金额（例如 10.00、10.02… 和 10.01、10.03…），并把另一种尾数的入账记为「已忽略」，不会认领。两家都要设置才能保证不撞；只设一家时，另一家的金额仍可能落到它那一半。

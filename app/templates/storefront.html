@@ -7,6 +7,10 @@
     <div>
         <h1>{{ words.title }}</h1>
         <p>{{ words.tagline }}</p>
+        {% set guide = guide_link() %}
+        {% if guide %}
+            <p class="hero-guide"><a href="{{ guide.url }}" target="_blank" rel="noopener noreferrer">{{ guide.text }}</a></p>
+        {% endif %}
     </div>
     <a class="button secondary" href="{{ url_for('order_query') }}">查询订单</a>
 </section>

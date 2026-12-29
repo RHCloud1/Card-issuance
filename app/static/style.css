@@ -336,6 +336,10 @@ td.actions > .link-button {
     margin: 0;
 }
 
+.hero .hero-guide {
+    margin-top: 8px;
+}
+
 .narrow {
     max-width: 720px;
     margin-left: auto;

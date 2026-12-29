@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from app.db import get_db, utcnow
 from app.main import create_app, import_cards
+from app.sites import parse_guide_urls
 
 from tests.test_commerce import FormTokens
 from tests.test_crypto import CryptoTestBase
@@ -68,6 +69,18 @@ class SitesTests(CryptoTestBase):
         # 别的站点的商品当作不存在
         self.assertEqual(self.get(self.client, f"/buy/{self.site_product}", MAIN).status_code, 404)
         self.assertEqual(self.get(self.client, f"/buy/{self.product}", JOIN).status_code, 404)
+
+    def test_guide_link_is_per_site(self):
+        self.assertNotIn("hero-guide", self.get(self.client, "/", MAIN).get_data(as_text=True))
+        self.app.config["GUIDE_LINK_TEXT"] = "使用教程"
+        self.app.config["GUIDE_LINK_URLS"] = parse_guide_urls("default=https://main.test/a?x=1, Bad=javascript:alert(1)")
+        self.assertIn('href="https://main.test/a?x=1"', self.get(self.client, "/", MAIN).get_data(as_text=True))
+        # 没有单独配网址的站点不显示，也不露出默认站点的网址
+        join = self.get(self.client, "/", JOIN).get_data(as_text=True)
+        self.assertNotIn("hero-guide", join)
+        self.assertNotIn("main.test", join)
+        self.app.config["GUIDE_LINK_URLS"] = parse_guide_urls("default=https://main.test/a,Join.Test=https://join.test/b")
+        self.assertIn('href="https://join.test/b"', self.get(self.client, "/", JOIN).get_data(as_text=True))
 
     def test_orders_are_isolated_per_site(self):
         response = self.order(self.client, self.site_product, JOIN)
